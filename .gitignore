@@ -1,0 +1,132 @@
+# =========================
+# Dependencies & Package Managers
+# =========================
+node_modules/
+.pnpm-store/
+.npmrc
+
+# =========================
+# Rust & Tauri Build Output
+# =========================
+/target/
+**/target/
+vendor/wry/Cargo.lock
+src-tauri/gen/schemas/
+src-tauri/*.dylib
+src-tauri/webview2-fixed-runtime/
+*.pdb
+portable/
+DBX_*_x64-portable.zip
+*.dmg
+*.app/
+*.AppImage
+*.deb
+*.rpm
+*.msi
+*.exe
+
+# =========================
+# Frontend Build, Test & Caches
+# =========================
+dist/
+**/dist/
+coverage/
+.vite/
+.turbo/
+.cache/
+*.tsbuildinfo
+
+# =========================
+# Unused Upstream Directories (not needed for local-only desktop app)
+# =========================
+/agents/
+/docs/
+/.github/
+openGauss-server/
+handoff.md
+dbx-er-diagram-architecture.html
+renovate.json
+
+# =========================
+# Local Runtime, Secrets & Databases
+# =========================
+.env
+.env.*
+!.env.example
+.dbx-plugin-signing-key.env
+dbx-devtest-connections.json
+/.dbx-dev/
+.dbx-web/
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# =========================
+# Logs, Temp & Generated Artifacts
+# =========================
+*.log
+npm-debug.log*
+pnpm-debug.log*
+tmp/
+temp/
+outputs/
+issue-assets/
+releases-*.json
+latest-en.json
+review_diff.json
+review_classified.json
+
+# =========================
+# Python / Java / Misc Tooling
+# =========================
+__pycache__/
+*.py[cod]
+.venv/
+.gradle/
+.wrangler/
+
+# =========================
+# OS & Editor Files
+# =========================
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.zed/
+
+# =========================
+# AI & Agent Tooling (never commit)
+# =========================
+.claude/
+.codex/
+.cursor/
+.gemini/
+.antigravity/
+.windsurf/
+.codegraph/
+.cortexkit/
+.workbuddy/
+.superpowers/
+.trellis/
+.worktrees/
+.zcode/
+.serena/
+.mimosa/
+.dlp-quarantine/
+.agents/
+openspec/
+.mcp.json
+AGENTS.md
+CLAUDE.md
+target-ai-write-confirmation/

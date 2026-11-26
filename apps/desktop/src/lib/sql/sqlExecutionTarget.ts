@@ -1,0 +1,99 @@
+import * as api from "@/lib/backend/api";
+import { mongoCommandRangeAtCursor, statementRangeAtCursor } from "@/lib/sql/sqlStatementRanges";
+import type { MongoQueryLanguage } from "@/lib/mongo/mongoSql";
+import type { DatabaseType } from "@/types/database";
+
+export type ExecuteMode = "all" | "current";
+
+export interface SqlExecutionSnapshot {
+  fullSql: string;
+  selectedSql: string;
+  cursorPos: number;
+  selectionFrom: number;
+  selectionTo: number;
+  editorViewportRequestId?: number;
+}
+
+export type SqlExecutionOverride = string | SqlExecutionSnapshot;
+
+export type SqlExecutionTargetKind = "cursor" | "nested" | "all";
+
+/**
+ * A candidate execution target surfaced by the execution target picker.
+ * `from`/`to` are offsets into the full document so the editor can highlight
+ * the corresponding range as a preview while the picker is open.
+ */
+export interface SqlExecutionCandidate {
+  kind: SqlExecutionTargetKind;
+  supportedKinds: SqlExecutionTargetKind[];
+  label: string;
+  /** 1-based nesting depth for `nested` candidates (1 = innermost). */
+  level?: number;
+  sql: string;
+  from: number;
+  to: number;
+}
+
+export interface SqlExecutionChoiceRequest {
+  fullSql: string;
+  selectedSql: string;
+  cursorPos: number;
+  candidates: SqlExecutionCandidate[];
+}
+
+export function isSqlExecutionSnapshot(value: SqlExecutionOverride | undefined): value is SqlExecutionSnapshot {
+  return typeof value === "object" && value !== null && typeof value.fullSql === "string" && typeof value.selectedSql === "string" && typeof value.cursorPos === "number" && typeof value.selectionFrom === "number" && typeof value.selectionTo === "number";
+}
+
+export function executionCandidateForMode(candidates: SqlExecutionCandidate[], mode: ExecuteMode, options: { executeAllOnBlankLine?: boolean } = {}): SqlExecutionCandidate | null {
+  if (mode === "current") {
+    // "current" keeps its historical meaning: the statement the cursor sits
+    // in — the OUTERMOST one. Nested subquery candidates (#15213) sort
+    // innermost-first ahead of it, so taking the LAST cursor-kind candidate
+    // stays correct for the no-nesting case (exactly one candidate) while the
+    // keyboard shortcut never silently starts running an inner query.
+    const cursorCandidates = candidates.filter((item) => item.supportedKinds.includes("cursor"));
+    const candidate = cursorCandidates.length > 0 ? cursorCandidates[cursorCandidates.length - 1]! : null;
+    if (candidate || !options.executeAllOnBlankLine) return candidate;
+    return candidates.find((item) => item.supportedKinds.includes("all")) ?? null;
+  }
+  const candidate = candidates.find((item) => item.supportedKinds.includes("all"));
+  if (candidate || !options.executeAllOnBlankLine) return candidate ?? null;
+  return null;
+}
+
+export function resolveExecutableSql(fullSql: string, selectedSql: string, options?: { mode?: ExecuteMode; cursorPos?: number }): string {
+  const trimmedSelection = selectedSql.trim();
+  if (trimmedSelection) return trimmedSelection;
+
+  if (options?.mode === "current" && options.cursorPos !== undefined) {
+    return fullSql;
+  }
+
+  return fullSql;
+}
+
+export async function resolveExecutableSqlWithBackend(fullSql: string, selectedSql: string, options?: { mode?: ExecuteMode; cursorPos?: number; databaseType?: DatabaseType; mongoQueryLanguage?: MongoQueryLanguage }): Promise<string> {
+  const trimmedSelection = selectedSql.trim();
+  if (trimmedSelection) return trimmedSelection;
+
+  if (options?.databaseType === "mongodb" && options.mongoQueryLanguage === "sql") {
+    if (options.mode === "current" && options.cursorPos !== undefined) {
+      return statementRangeAtCursor(fullSql, options.cursorPos)?.sql ?? fullSql;
+    }
+    return fullSql;
+  }
+
+  if (options?.databaseType === "mongodb") {
+    if (options.mode === "current" && options.cursorPos !== undefined) {
+      return mongoCommandRangeAtCursor(fullSql, options.cursorPos)?.sql ?? fullSql;
+    }
+    return fullSql;
+  }
+
+  if (options?.mode === "current" && options.cursorPos !== undefined) {
+    return await api.findStatementAtCursor(fullSql, options.cursorPos, options.databaseType);
+  }
+
+  return fullSql;
+}
