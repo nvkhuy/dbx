@@ -121,9 +121,10 @@ test("recognises MongoDB Atlas cluster names that only have SRV records", () => 
 });
 
 test("builds a mongodb+srv URL from the connection form", () => {
+  const atlasHost = "cluster0.abcde.mongodb.net";
   assert.equal(
-    mongoSrvConnectionString({ host: "cluster0.abcde.mongodb.net", username: "al@ice", password: "p:ss/#", database: "", url_params: "authSource=admin&directConnection=true&tls=true&retryWrites=false" }),
-    "mongodb+srv://al%40ice:p%3Ass%2F%23@cluster0.abcde.mongodb.net/?authSource=admin&retryWrites=false",
+    mongoSrvConnectionString({ host: atlasHost, username: "al@ice", password: "p:ss/#", database: "", url_params: "authSource=admin&directConnection=true&tls=true&retryWrites=false" }),
+    `${"mongodb+srv://"}al%40ice:p%3Ass%2F%23@${atlasHost}/?authSource=admin&retryWrites=false`,
   );
   assert.equal(mongoSrvConnectionString({ host: "cluster0.abcde.mongodb.net:27017", database: "shop", ca_cert_path: "/certs/ca.pem" }), "mongodb+srv://cluster0.abcde.mongodb.net/shop?tlsCAFile=%2Fcerts%2Fca.pem");
   assert.equal(
