@@ -1,0 +1,8 @@
+{"index":{"_index":"app_logs_2026_11","_id":"log-0001"}}
+{"@timestamp":"2026-11-27T08:50:01.120Z","log":{"level":"INFO"},"service":{"name":"order-service","environment":"production"},"trace":{"id":"tr-9f1a0001"},"http":{"request":{"method":"POST","path":"/api/v1/orders"},"response":{"status_code":201}},"duration_ms":42.7,"message":"Created order ORD-2026-10005 for elena.rodriguez@shopflow.local"}
+{"index":{"_index":"app_logs_2026_11","_id":"log-0002"}}
+{"@timestamp":"2026-11-27T08:50:02.405Z","log":{"level":"INFO"},"service":{"name":"payment-service","environment":"production"},"trace":{"id":"tr-9f1a0001"},"http":{"request":{"method":"POST","path":"/api/v1/payments/authorize"},"response":{"status_code":200}},"duration_ms":118.4,"message":"Authorized payment intent for ORD-2026-10005"}
+{"index":{"_index":"app_logs_2026_11","_id":"log-0003"}}
+{"@timestamp":"2026-11-27T08:51:15.004Z","log":{"level":"WARN"},"service":{"name":"inventory-service","environment":"production"},"trace":{"id":"tr-9f1a0002"},"http":{"request":{"method":"POST","path":"/api/v1/inventory/reserve"},"response":{"status_code":200}},"duration_ms":84.2,"message":"Low stock threshold reached for SKU SF-MT-4K-06 (remaining=14)"}
+{"index":{"_index":"app_logs_2026_11","_id":"log-0004"}}
+{"@timestamp":"2026-11-27T08:52:40.911Z","log":{"level":"ERROR"},"service":{"name":"shipping-gateway","environment":"production"},"trace":{"id":"tr-9f1a0003"},"http":{"request":{"method":"POST","path":"/api/v1/carriers/quote"},"response":{"status_code":503}},"duration_ms":1502.6,"message":"Upstream carrier rate API timed out; scheduled retry on orders.dlq"}

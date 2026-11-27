@@ -1,0 +1,18 @@
+<clickhouse>
+    <timezone>UTC</timezone>
+    <max_concurrent_queries>100</max_concurrent_queries>
+    <listen_host>0.0.0.0</listen_host>
+
+    <query_log>
+        <database>system</database>
+        <table>query_log</table>
+        <partition_by>toYYYYMM(event_date)</partition_by>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+    </query_log>
+
+    <logger>
+        <level>information</level>
+        <console>true</console>
+    </logger>
+</clickhouse>

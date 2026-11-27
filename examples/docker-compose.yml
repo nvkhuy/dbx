@@ -1,0 +1,302 @@
+name: ${COMPOSE_PROJECT_NAME:-dbx-examples}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. PostgreSQL 16 (Multi-schema OLTP, partitions, triggers, views, RBAC)
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: dbx-example-postgres
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 512m
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-shopflow}
+      POSTGRES_USER: ${POSTGRES_USER:-dbx_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-DbxPgAdmin_2026}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-dbx_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-DbxPgApp_2026}
+      POSTGRES_READONLY_USER: ${POSTGRES_READONLY_USER:-dbx_readonly}
+      POSTGRES_READONLY_PASSWORD: ${POSTGRES_READONLY_PASSWORD:-DbxPgRead_2026}
+      TZ: UTC
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/config/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/init/00_bootstrap.sh:/docker-entrypoint-initdb.d/00_bootstrap.sh:ro
+      - ./postgres/migrate.sh:/opt/dbx/migrate.sh:ro
+      - ./postgres/migrations:/opt/dbx/migrations:ro
+      - ./postgres/seeds:/opt/dbx/seeds:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dbx_admin} -d ${POSTGRES_DB:-shopflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks:
+      - dbx-examples-net
+
+  # ----------------------------------------------------------------------------
+  # 2. ClickHouse 24.8 (OLAP MergeTree, Materialized Views, TTL, SQL RBAC)
+  # ----------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: dbx-example-clickhouse
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1g
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-analytics}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dbx_admin}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-DbxChAdmin_2026}
+      CLICKHOUSE_READONLY_USER: ${CLICKHOUSE_READONLY_USER:-dbx_readonly}
+      CLICKHOUSE_READONLY_PASSWORD: ${CLICKHOUSE_READONLY_PASSWORD:-DbxChRead_2026}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${BIND_ADDRESS:-127.0.0.1}:${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/config/config.d/custom.xml:/etc/clickhouse-server/config.d/custom.xml:ro
+      - ./clickhouse/migrate.sh:/opt/dbx/migrate.sh:ro
+      - ./clickhouse/migrations:/opt/dbx/migrations:ro
+      - ./clickhouse/seeds:/opt/dbx/seeds:ro
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user ${CLICKHOUSE_USER:-dbx_admin} --password ${CLICKHOUSE_PASSWORD:-DbxChAdmin_2026} --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+    networks:
+      - dbx-examples-net
+
+  # ----------------------------------------------------------------------------
+  # 3. Redis 7.4 (AOF+RDB persistence, ACL roles, Strings/Hash/List/Set/ZSet/Stream)
+  # ----------------------------------------------------------------------------
+  redis:
+    image: redis:7.4-alpine
+    container_name: dbx-example-redis
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 384m
+    command:
+      - "redis-server"
+      - "/usr/local/etc/redis/redis.conf"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:-DbxRedisAdmin_2026}"
+    environment:
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-DbxRedisAdmin_2026}
+      REDIS_ADMIN_USER: ${REDIS_ADMIN_USER:-dbx_admin}
+      REDIS_ADMIN_PASSWORD: ${REDIS_ADMIN_PASSWORD:-DbxRedisAdmin_2026}
+      REDIS_READONLY_USER: ${REDIS_READONLY_USER:-dbx_readonly}
+      REDIS_READONLY_PASSWORD: ${REDIS_READONLY_PASSWORD:-DbxRedisRead_2026}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+      - ./redis/config/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./redis/seed.sh:/opt/dbx/seed.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-DbxRedisAdmin_2026} --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - dbx-examples-net
+
+  # ----------------------------------------------------------------------------
+  # 4. MongoDB 7.0 (Auth enabled, JSON Schema validators, compound/TTL/text indexes)
+  # ----------------------------------------------------------------------------
+  mongodb:
+    image: mongo:7.0
+    container_name: dbx-example-mongodb
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 768m
+    command: ["mongod", "--config", "/etc/mongod.conf"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-dbx_admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-DbxMongoAdmin_2026}
+      MONGO_INITDB_DATABASE: ${MONGO_APP_DB:-shopflow}
+      MONGO_APP_DB: ${MONGO_APP_DB:-shopflow}
+      MONGO_APP_USER: ${MONGO_APP_USER:-dbx_app}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:-DbxMongoApp_2026}
+      MONGO_READONLY_USER: ${MONGO_READONLY_USER:-dbx_readonly}
+      MONGO_READONLY_PASSWORD: ${MONGO_READONLY_PASSWORD:-DbxMongoRead_2026}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongodb_data:/data/db
+      - ./mongodb/config/mongod.conf:/etc/mongod.conf:ro
+      - ./mongodb/init:/opt/dbx/init:ro
+      - ./mongodb/migrations:/opt/dbx/migrations:ro
+      - ./mongodb/seeds:/opt/dbx/seeds:ro
+      - ./mongodb/migrate.sh:/opt/dbx/migrate.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mongosh --quiet -u ${MONGO_INITDB_ROOT_USERNAME:-dbx_admin} -p ${MONGO_INITDB_ROOT_PASSWORD:-DbxMongoAdmin_2026} --authenticationDatabase admin --eval 'db.adminCommand({ ping: 1 }).ok' | grep -q 1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+    networks:
+      - dbx-examples-net
+
+  # ----------------------------------------------------------------------------
+  # 5. Elasticsearch 8.15 (Security/RBAC, templates, versioned indices & aliases)
+  # ----------------------------------------------------------------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    container_name: dbx-example-elasticsearch
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1280m
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      xpack.security.enrollment.enabled: "false"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      ELASTIC_USER: ${ELASTIC_USER:-elastic}
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-DbxEsAdmin_2026}
+      ELASTIC_READONLY_USER: ${ELASTIC_READONLY_USER:-dbx_readonly}
+      ELASTIC_READONLY_PASSWORD: ${ELASTIC_READONLY_PASSWORD:-DbxEsRead_2026}
+      ES_JAVA_OPTS: ${ES_JAVA_OPTS:--Xms512m -Xmx512m}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${ELASTIC_PORT:-9200}:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+      - ./elasticsearch/migrations:/opt/dbx/migrations:ro
+      - ./elasticsearch/seeds:/opt/dbx/seeds:ro
+      - ./elasticsearch/migrate.sh:/opt/dbx/migrate.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS -u ${ELASTIC_USER:-elastic}:${ELASTIC_PASSWORD:-DbxEsAdmin_2026} http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s >/dev/null",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+    networks:
+      - dbx-examples-net
+
+  # ----------------------------------------------------------------------------
+  # 6. Apache Kafka 3.8 (KRaft mode, SASL_PLAINTEXT PLAIN auth, compacted & DLQ topics)
+  # ----------------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: dbx-example-kafka
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1g
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://${BIND_ADDRESS:-127.0.0.1}:${KAFKA_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SASL_PLAINTEXT,EXTERNAL:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/kafka_server_jaas.conf"
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${KAFKA_PORT:-9092}:9092"
+    volumes:
+      - kafka_data:/tmp/kraft-combined-logs
+      - ./kafka/config/kafka_server_jaas.conf:/etc/kafka/kafka_server_jaas.conf:ro
+      - ./kafka/config/client.properties:/etc/kafka/client.properties:ro
+      - ./kafka/init.sh:/opt/dbx/init.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:29092 --command-config /etc/kafka/client.properties >/dev/null 2>&1",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+    networks:
+      - dbx-examples-net
+
+  # ----------------------------------------------------------------------------
+  # 7. RabbitMQ 3.13 (AMQP + Management API, vhosts, quorum queues, DLX policies)
+  # ----------------------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: dbx-example-rabbitmq
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 512m
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-dbx_admin}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-DbxMqAdmin_2026}
+      RABBITMQ_APP_USER: ${RABBITMQ_APP_USER:-dbx_app}
+      RABBITMQ_APP_PASS: ${RABBITMQ_APP_PASS:-DbxMqApp_2026}
+      RABBITMQ_READONLY_USER: ${RABBITMQ_READONLY_USER:-dbx_readonly}
+      RABBITMQ_READONLY_PASSWORD: ${RABBITMQ_READONLY_PASSWORD:-DbxMqRead_2026}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-shopflow}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_AMQP_PORT:-5672}:5672"
+      - "${BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_MGMT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/config/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/init.sh:/opt/dbx/init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+    networks:
+      - dbx-examples-net
+
+networks:
+  dbx-examples-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  redis_data:
+  mongodb_data:
+  elasticsearch_data:
+  kafka_data:
+  rabbitmq_data:

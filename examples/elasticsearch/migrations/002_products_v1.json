@@ -1,0 +1,41 @@
+{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0,
+    "analysis": {
+      "analyzer": {
+        "sku_analyzer": {
+          "type": "custom",
+          "tokenizer": "keyword",
+          "filter": ["lowercase"]
+        }
+      }
+    }
+  },
+  "aliases": {
+    "products": {}
+  },
+  "mappings": {
+    "properties": {
+      "sku": { "type": "text", "analyzer": "sku_analyzer", "fields": { "keyword": { "type": "keyword" } } },
+      "name": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+      "description": { "type": "text" },
+      "category": { "type": "keyword" },
+      "price": { "type": "scaled_float", "scaling_factor": 100 },
+      "currency": { "type": "keyword" },
+      "in_stock": { "type": "boolean" },
+      "stock_qty": { "type": "integer" },
+      "rating": { "type": "float" },
+      "tags": { "type": "keyword" },
+      "variants": {
+        "type": "nested",
+        "properties": {
+          "color": { "type": "keyword" },
+          "sku_suffix": { "type": "keyword" },
+          "stock": { "type": "integer" }
+        }
+      },
+      "updated_at": { "type": "date" }
+    }
+  }
+}

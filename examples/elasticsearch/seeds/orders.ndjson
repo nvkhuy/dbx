@@ -1,0 +1,12 @@
+{"index":{"_index":"orders_v1","_id":"ORD-2026-10001"}}
+{"order_number":"ORD-2026-10001","customer_email":"alice.chen@shopflow.local","customer_tier":"enterprise","status":"delivered","country_code":"US","currency":"USD","total_amount":851.04,"item_count":2,"placed_at":"2026-11-18T14:22:00Z"}
+{"index":{"_index":"orders_v1","_id":"ORD-2026-10002"}}
+{"order_number":"ORD-2026-10002","customer_email":"marcus.silva@shopflow.local","customer_tier":"gold","status":"shipped","country_code":"GB","currency":"USD","total_amount":462.24,"item_count":2,"placed_at":"2026-11-21T09:15:00Z"}
+{"index":{"_index":"orders_v1","_id":"ORD-2026-10003"}}
+{"order_number":"ORD-2026-10003","customer_email":"priya.patel@shopflow.local","customer_tier":"silver","status":"processing","country_code":"SG","currency":"USD","total_amount":386.64,"item_count":2,"placed_at":"2026-11-24T11:40:00Z"}
+{"index":{"_index":"orders_v1","_id":"ORD-2026-10004"}}
+{"order_number":"ORD-2026-10004","customer_email":"kenji.sato@shopflow.local","customer_tier":"gold","status":"confirmed","country_code":"JP","currency":"USD","total_amount":646.92,"item_count":1,"placed_at":"2026-11-26T03:05:00Z"}
+{"index":{"_index":"orders_v1","_id":"ORD-2026-10005"}}
+{"order_number":"ORD-2026-10005","customer_email":"elena.rodriguez@shopflow.local","customer_tier":"standard","status":"pending","country_code":"DE","currency":"USD","total_amount":311.04,"item_count":2,"placed_at":"2026-11-27T08:50:00Z"}
+{"index":{"_index":"orders_v1","_id":"ORD-2026-10006"}}
+{"order_number":"ORD-2026-10006","customer_email":"noah.brooks@shopflow.local","customer_tier":"enterprise","status":"delivered","country_code":"CA","currency":"USD","total_amount":1562.76,"item_count":3,"placed_at":"2026-11-20T17:10:00Z"}
