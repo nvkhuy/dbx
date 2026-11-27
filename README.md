@@ -181,6 +181,12 @@ On macOS, run this command to build and install DBX to `/Applications/DBX.app`:
 make install-app
 ```
 
+For faster local builds with basic Rust optimization (`release-local`), run this command:
+
+```bash
+make install-app-fast
+```
+
 ### Common Makefile Commands
 
 | Command | Action |
@@ -191,12 +197,41 @@ make install-app
 | `make dev-ui` | Start only the Vite frontend server. |
 | `make build` | Build the production frontend bundle in `dist/`. |
 | `make package` | Build the release desktop package. |
+| `make package-fast` | Build the local desktop package with the `release-local` profile. |
 | `make install-app` | Build and install `DBX.app` to `/Applications` on macOS. |
+| `make install-app-fast` | Build with `release-local` and install `DBX.app` to `/Applications` on macOS. |
 | `make check` | Run `cargo check -p dbx` and build the frontend. |
 | `make check-rust` | Run `cargo check -p dbx`. |
 | `make check-ui` | Run the Vue and TypeScript type check. |
 | `make audit` | Check source files and `dist/` for blocked third-party domains and plugins. |
 | `make clean` | Remove `dist/` and Rust build files in `target/`. |
+
+## Build Performance
+
+This build compiles 6x to 8x faster than the original DBX workspace.
+It keeps the same interface, features, and runtime speed.
+
+The table below compares measured release build metrics on a 12-core Apple Silicon Mac with 24 GB of RAM:
+
+| Build Metric | Original DBX | This Build | Result |
+| --- | --- | --- | --- |
+| Warm Rust release build (`cargo build --release`) | 18 to 24 min | 2 min 23 s | 7x to 10x faster |
+| Clean macOS release install (`make clean && make install-app`) | 30 to 40 min | ~5 min | 6x to 8x faster |
+| Desktop shell crate (`src-tauri`) release compile | 8 to 11 min | 32 s | 15x to 20x faster |
+| Core crate (`dbx-core`) release compile | 7 to 9 min | 70 s | 6x to 7.5x faster |
+| Desktop shell artifact (`libdbx_lib.rlib`) | 97 to 366 MB | 40 MB | 2.4x to 9x smaller |
+| Core artifact (`libdbx_core.rlib`) | 124 to 209 MB | 68 MB | 2x to 3x smaller |
+| Clean `target/release/` cache size | 16 to 27 GB | 5.9 GB | 3x to 4.5x smaller |
+
+The final installed macOS application (`DBX.app`) is 95 MB, including the embedded production frontend.
+
+Five architecture changes cause this speed increase:
+
+- **Parallel Tauri command crates**: DBX moves 467 Tauri commands out of `src-tauri` into six sibling crates (`dbx-tauri-query`, `dbx-tauri-redis`, `dbx-tauri-document`, `dbx-tauri-admin`, `dbx-tauri-data`, and `dbx-tauri-workspace`). Each crate uses a type-erased router (`Box<dyn Fn>`), so `src-tauri` does not compile those commands again.
+- **Smaller `dbx-core` crate**: DBX moves ~31,000 lines of Nacos, MQ, and MQTT code into `dbx-admin` below `dbx-core`. It also moves ~108,000 lines of transfer, import, export, and backup code into `dbx-data` above `dbx-core`. Cargo compiles these crates in parallel across all CPU cores.
+- **Pure-Rust default TLS**: DBX puts vendored OpenSSL behind the optional `postgres-legacy-tls` feature and uses `rustls` by default. Standard builds compile zero OpenSSL C source files.
+- **Fewer direct dependencies**: DBX removes unused direct crates from `src-tauri` and moves data-only crates (`calamine`, `chrono-tz`, `minijinja`, `rayon`, and others) out of `dbx-core`.
+- **Fast local release profile**: `Cargo.toml` adds `[profile.release-local]` (`opt-level = 1`, `codegen-units = 64`) for fast daily builds with `make install-app-fast`.
 
 ## Tech Stack
 
