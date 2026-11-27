@@ -889,91 +889,91 @@ export async function aiAgentStream(
   }
 }
 
-export async function saveAiConfig(config: AiConfig): Promise<void> {
-  return invoke("save_ai_config", { config });
+export async function saveAiConfig(_config: AiConfig): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function saveAiProviderConfig(provider: string, config: AiConfig): Promise<void> {
-  return invoke("save_ai_provider_config", { provider, config });
+export async function saveAiProviderConfig(_provider: string, _config: AiConfig): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
 export async function loadAiProviderConfigs(): Promise<Record<string, AiConfig>> {
-  return invoke("load_ai_provider_configs");
+  return {};
 }
 
-export async function aiTestConnection(config: AiConfig): Promise<AiTestConnectionResult> {
-  return invoke("ai_test_connection", { config });
+export async function aiTestConnection(_config: AiConfig): Promise<AiTestConnectionResult> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function aiListModels(config: AiConfig): Promise<AiModelInfo[]> {
-  return invoke("ai_list_models", { config });
+export async function aiListModels(_config: AiConfig): Promise<AiModelInfo[]> {
+  return [];
 }
 
-export async function aiResolveModelEffort(config: AiConfig, modelId: string): Promise<AiEffortCapability> {
-  return invoke("ai_resolve_model_effort", { config, modelId });
+export async function aiResolveModelEffort(_config: AiConfig, _modelId: string): Promise<AiEffortCapability> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function saveAiChatSelection(selection: AiChatSelectionState): Promise<void> {
-  return invoke("save_ai_chat_selection", { selection });
+export async function saveAiChatSelection(_selection: AiChatSelectionState): Promise<void> {
+  return;
 }
 
 export async function loadAiChatSelection(): Promise<AiChatSelectionState | null> {
-  return invoke("load_ai_chat_selection");
+  return null;
 }
 
-export async function aiCancelStream(sessionId: string): Promise<boolean> {
-  return invoke("ai_cancel_stream", { sessionId });
+export async function aiCancelStream(_sessionId: string): Promise<boolean> {
+  return false;
 }
 
 /** Answers a pending plugin tool approval of the agent run `sessionId`; false when nothing was waiting. */
-export async function resolveAiToolApproval(sessionId: string, approvalId: string, approved: boolean): Promise<boolean> {
-  return invoke("ai_resolve_tool_approval", { sessionId, approvalId, approved });
+export async function resolveAiToolApproval(_sessionId: string, _approvalId: string, _approved: boolean): Promise<boolean> {
+  return false;
 }
 
 /** Plugin ids whose MCP tools the built-in AI agent may call. */
 export async function getAiPluginToolPlugins(): Promise<string[]> {
-  return invoke("get_ai_plugin_tool_plugins");
+  return [];
 }
 
-export async function setAiPluginToolPluginEnabled(pluginId: string, enabled: boolean): Promise<string[]> {
-  return invoke("set_ai_plugin_tool_plugin_enabled", { pluginId, enabled });
+export async function setAiPluginToolPluginEnabled(_pluginId: string, _enabled: boolean): Promise<string[]> {
+  return [];
 }
 
 /** Tools the built-in AI would get from a plugin (may start its sidecar). */
-export async function previewPluginAiTools(pluginId: string): Promise<PluginToolPreview> {
-  return invoke("preview_plugin_ai_tools", { pluginId });
+export async function previewPluginAiTools(_pluginId: string): Promise<PluginToolPreview> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function saveAiConfigs(configs: AiConfigItem[]): Promise<void> {
-  return invoke("save_ai_configs", { configs });
+export async function saveAiConfigs(_configs: AiConfigItem[]): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
 export async function loadAiConfigs(): Promise<AiConfigItem[]> {
-  return invoke("load_ai_configs");
+  return [];
 }
 
-export async function setDefaultAiConfig(configId: string): Promise<void> {
-  return invoke("set_default_ai_config", { configId });
+export async function setDefaultAiConfig(_configId: string): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function saveAiConfigItem(config: AiConfigItem): Promise<void> {
-  return invoke("save_ai_config_item", { config });
+export async function saveAiConfigItem(_config: AiConfigItem): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function deleteAiConfig(configId: string): Promise<void> {
-  return invoke("delete_ai_config", { configId });
+export async function deleteAiConfig(_configId: string): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
 export async function loadCcSwitchAiConfigs(): Promise<CcSwitchImportResult> {
-  return invoke("load_cc_switch_ai_configs");
+  return { configs: [], skipped: [] } as unknown as CcSwitchImportResult;
 }
 
 export async function loadMagpieAiConfigs(): Promise<CcSwitchImportResult> {
-  return invoke("load_magpie_ai_configs");
+  return { configs: [], skipped: [] } as unknown as CcSwitchImportResult;
 }
 
 export async function loadAiConfig(): Promise<AiConfig | null> {
-  return invoke("load_ai_config");
+  return null;
 }
 
 export async function loadDesktopSettings(): Promise<DesktopSettings> {
@@ -985,43 +985,43 @@ export async function saveDesktopSettings(settings: DesktopSettings): Promise<vo
 }
 
 export async function loadMcpGlobalPolicy(): Promise<McpGlobalPolicy> {
-  return invoke("load_mcp_global_policy");
+  return { configured: false, mode: "off", defaultAccess: "deny", allowedTools: [], pluginToolsMode: "off", queryTimeoutSecs: null } as unknown as McpGlobalPolicy;
 }
 
-export async function saveMcpGlobalPolicy(policy: Omit<McpGlobalPolicy, "configured">): Promise<void> {
-  return invoke("save_mcp_global_policy", { policy });
+export async function saveMcpGlobalPolicy(_policy: Omit<McpGlobalPolicy, "configured">): Promise<void> {
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function loadMcpToolCatalog(): Promise<McpToolCatalog> {
-  return invoke("load_mcp_tool_catalog");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function loadMcpAccessPolicy(): Promise<McpAccessPolicy> {
-  return invoke("load_mcp_access_policy");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function resetInvalidMcpAccessPolicy(): Promise<void> {
-  return invoke("reset_invalid_mcp_access_policy");
+  return;
 }
 
-export async function setMcpPluginScopeRule(connectionId: string, kind: string, value: string | null, rule: McpAccessRule | null, subScope: McpSubScopeMode | null): Promise<McpAccessPolicy> {
-  return invoke("set_mcp_plugin_scope_rule", { connectionId, kind, value, rule, subScope });
+export async function setMcpPluginScopeRule(_connectionId: string, _kind: string, _value: string | null, _rule: McpAccessRule | null, _subScope: McpSubScopeMode | null): Promise<McpAccessPolicy> {
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function listPluginMcpViews(): Promise<PluginMcpView[]> {
-  return invoke("list_plugin_mcp_views");
+  return [];
 }
 
-export async function loadPluginMcpView(pluginId: string): Promise<PluginMcpView> {
-  return invoke("load_plugin_mcp_view", { pluginId });
+export async function loadPluginMcpView(_pluginId: string): Promise<PluginMcpView> {
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
-export async function listMcpPluginScopes(pluginId: string, connectionId: string): Promise<{ values: string[] }> {
-  return invoke("list_mcp_plugin_scopes", { pluginId, connectionId });
+export async function listMcpPluginScopes(_pluginId: string, _connectionId: string): Promise<{ values: string[] }> {
+  return { values: [] };
 }
 
-export async function savePluginMcpGrant(pluginId: string, grant: PluginMcpGrant, approveCurrent: boolean): Promise<PluginMcpView> {
-  return invoke("save_plugin_mcp_grant", { pluginId, grant, approveCurrent });
+export async function savePluginMcpGrant(_pluginId: string, _grant: PluginMcpGrant, _approveCurrent: boolean): Promise<PluginMcpView> {
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export interface McpHttpServerSettings {
@@ -1440,11 +1440,11 @@ export async function pendingOpenConnectionLinks(): Promise<string[]> {
 }
 
 export async function pendingOpenAiConfigLinks(): Promise<string[]> {
-  return invoke("pending_open_ai_config_links");
+  return [];
 }
 
 export async function pendingOpenPluginInstallLinks(): Promise<string[]> {
-  return invoke("pending_open_plugin_install_links");
+  return [];
 }
 
 export interface ExternalSqlFileSnapshot {
@@ -1703,43 +1703,36 @@ export interface AiRun {
   updatedAt: string;
 }
 
-export async function saveAiConversation(conversation: AiConversation): Promise<void> {
-  return invoke("save_ai_conversation", { conversation });
+export async function saveAiConversation(_conversation: AiConversation): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-/** Patches only the plugin attachment list, so an old transcript snapshot is
- *  never re-written over newer messages (attachment toggles + repair path). */
-export async function updateAiConversationPluginConnections(conversationId: string, pluginConnectionIds: string[]): Promise<void> {
-  return invoke("update_ai_conversation_plugin_connections", { conversationId, pluginConnectionIds });
+export async function updateAiConversationPluginConnections(_conversationId: string, _pluginConnectionIds: string[]): Promise<void> {
+  return;
 }
 
-/** Writes only the pin columns (#14226). Pinning is a property toggle, so it must
- *  not rewrite the transcript: a whole-record write races every streaming
- *  snapshot and would make a failed pin stick on disk via the snapshot path.
- *  Resolves `false` when the conversation no longer exists, so the caller drops
- *  its stale row instead of confirming a pin nothing on disk carries. */
-export async function saveAiConversationPin(id: string, pinned: boolean, pinnedAt?: string): Promise<boolean> {
-  return invoke<boolean>("save_ai_conversation_pin", { id, pinned, pinnedAt: pinnedAt ?? null });
+export async function saveAiConversationPin(_id: string, _pinned: boolean, _pinnedAt?: string): Promise<boolean> {
+  return false;
 }
 
 export async function loadAiConversations(): Promise<AiConversation[]> {
-  return invoke("load_ai_conversations");
+  return [];
 }
 
-export async function deleteAiConversation(id: string): Promise<void> {
-  return invoke("delete_ai_conversation", { id });
+export async function deleteAiConversation(_id: string): Promise<void> {
+  return;
 }
 
-export async function saveAiRun(run: AiRun): Promise<void> {
-  return invoke("save_ai_run", { run });
+export async function saveAiRun(_run: AiRun): Promise<void> {
+  return;
 }
 
-export async function saveAiRunState(conversation: AiConversation, run: AiRun): Promise<void> {
-  return invoke("save_ai_run_state", { conversation, run });
+export async function saveAiRunState(_conversation: AiConversation, _run: AiRun): Promise<void> {
+  return;
 }
 
 export async function loadAiRuns(): Promise<AiRun[]> {
-  return invoke("load_ai_runs");
+  return [];
 }
 
 // --- Prompt Templates ---
@@ -1753,31 +1746,31 @@ export interface PromptTemplate {
 }
 
 export async function loadPromptTemplates(): Promise<PromptTemplate[]> {
-  return invoke("load_prompt_templates");
+  return [];
 }
 
-export async function savePromptTemplate(id: string, name: string, content: string): Promise<PromptTemplate> {
-  return invoke("save_prompt_template", { id, name, content });
+export async function savePromptTemplate(_id: string, _name: string, _content: string): Promise<PromptTemplate> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function deletePromptTemplate(id: string): Promise<void> {
-  return invoke("delete_prompt_template", { id });
+export async function deletePromptTemplate(_id: string): Promise<void> {
+  return;
 }
 
 export async function getAiGlobalCustomInstructions(): Promise<string> {
-  return invoke("get_ai_global_custom_instructions");
+  return "";
 }
 
-export async function setAiGlobalCustomInstructions(content: string): Promise<void> {
-  return invoke("set_ai_global_custom_instructions", { content });
+export async function setAiGlobalCustomInstructions(_content: string): Promise<void> {
+  return Promise.reject(new Error("AI is disabled in local-only mode."));
 }
 
-export async function listUserSkills(settings: UserSkillRootSettings): Promise<UserSkillsListResult> {
-  return invoke("list_user_skills", { customRootEnabled: settings.customRootEnabled, customRoot: settings.customRoot });
+export async function listUserSkills(_settings: UserSkillRootSettings): Promise<UserSkillsListResult> {
+  return { skills: [], warnings: [] } as unknown as UserSkillsListResult;
 }
 
-export async function readUserSkills(ids: string[], settings: UserSkillRootSettings): Promise<UserSkillsReadResult> {
-  return invoke("read_user_skills", { ids, customRootEnabled: settings.customRootEnabled, customRoot: settings.customRoot });
+export async function readUserSkills(_ids: string[], _settings: UserSkillRootSettings): Promise<UserSkillsReadResult> {
+  return { skills: [], warnings: [] } as unknown as UserSkillsReadResult;
 }
 
 export async function testConnection(config: ConnectionConfig): Promise<string> {
@@ -3249,84 +3242,83 @@ export async function decryptConfig(payload: unknown, passphrase: string): Promi
 }
 
 export async function listPlugins(): Promise<InstalledPlugin[]> {
-  return invoke("list_plugins");
+  return [];
 }
 
 export async function listPluginTrustedKeys(): Promise<PluginTrustedKey[]> {
-  return invoke("list_plugin_trusted_keys");
+  return [];
 }
 
-export async function savePluginTrustedKey(keyId: string, publicKey: string): Promise<PluginTrustedKey[]> {
-  return invoke("save_plugin_trusted_key", { keyId, publicKey });
+export async function savePluginTrustedKey(_keyId: string, _publicKey: string): Promise<PluginTrustedKey[]> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function removePluginTrustedKey(keyId: string): Promise<PluginTrustedKey[]> {
-  return invoke("remove_plugin_trusted_key", { keyId });
+export async function removePluginTrustedKey(_keyId: string): Promise<PluginTrustedKey[]> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
 export async function listPluginRepositories(): Promise<PluginRepository[]> {
-  return invoke("list_plugin_repositories");
+  return [];
 }
 
-export async function savePluginRepository(repository: PluginRepository): Promise<PluginRepository[]> {
-  return invoke("save_plugin_repository", { repository });
+export async function savePluginRepository(_repository: PluginRepository): Promise<PluginRepository[]> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function removePluginRepository(repositoryId: string): Promise<PluginRepository[]> {
-  return invoke("remove_plugin_repository", { repositoryId });
+export async function removePluginRepository(_repositoryId: string): Promise<PluginRepository[]> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
 export async function fetchPluginMarketplaceCatalogs(): Promise<PluginRepositoryCatalogResult[]> {
-  return invoke("fetch_plugin_marketplace_catalogs");
+  return [];
 }
 
-export async function installMarketplacePlugin(request: PluginMarketplaceInstallRequest): Promise<PluginInstallResult> {
-  return invoke("install_marketplace_plugin", { request });
+export async function installMarketplacePlugin(_request: PluginMarketplaceInstallRequest): Promise<PluginInstallResult> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function installPluginPackage(pathOrFile: string | File, allowUnsigned = false): Promise<PluginInstallResult> {
-  if (typeof pathOrFile !== "string") throw new Error("Desktop plugin installation requires a local .dbxp file path");
-  return invoke("install_plugin_package", { path: pathOrFile, allowUnsigned });
+export async function installPluginPackage(_pathOrFile: string | File, _allowUnsigned = false): Promise<PluginInstallResult> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function installPluginPackageFromUrl(url: string, allowUnsigned = false): Promise<PluginInstallResult> {
-  return invoke("install_plugin_package_from_url", { url, allowUnsigned });
+export async function installPluginPackageFromUrl(_url: string, _allowUnsigned = false): Promise<PluginInstallResult> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function rollbackPlugin(pluginId: string): Promise<PluginRollbackResult> {
-  return invoke("rollback_plugin", { pluginId });
+export async function rollbackPlugin(_pluginId: string): Promise<PluginRollbackResult> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function uninstallPlugin(pluginId: string): Promise<InstalledPlugin[]> {
-  return invoke("uninstall_plugin", { pluginId });
+export async function uninstallPlugin(_pluginId: string): Promise<InstalledPlugin[]> {
+  return [];
 }
 
-export async function activatePlugin(pluginId: string): Promise<ActivePluginSession[]> {
-  return invoke("activate_plugin", { pluginId });
+export async function activatePlugin(_pluginId: string): Promise<ActivePluginSession[]> {
+  return [];
 }
 
 export async function listActivePlugins(): Promise<ActivePluginSession[]> {
-  return invoke("list_active_plugins");
+  return [];
 }
 
-export async function stopPlugin(pluginId: string): Promise<void> {
-  return invoke("stop_plugin", { pluginId });
+export async function stopPlugin(_pluginId: string): Promise<void> {
+  return;
 }
 
-export async function invokePlugin<T = unknown>(pluginId: string, method: string, params: unknown = null, timeoutMs?: number): Promise<T> {
-  return invoke("invoke_plugin", { pluginId, method, params, timeoutMs });
+export async function invokePlugin<T = unknown>(_pluginId: string, _method: string, _params: unknown = null, _timeoutMs?: number): Promise<T> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function invokePluginConnectionAction(config: ConnectionConfig, actionId: string): Promise<PluginConnectionActionResult> {
-  return invoke("invoke_plugin_connection_action", { config, actionId });
+export async function invokePluginConnectionAction(_config: ConnectionConfig, _actionId: string): Promise<PluginConnectionActionResult> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
-export async function notifyPlugin(pluginId: string, method: string, params: unknown = null): Promise<void> {
-  return invoke("notify_plugin", { pluginId, method, params });
+export async function notifyPlugin(_pluginId: string, _method: string, _params: unknown = null): Promise<void> {
+  return;
 }
 
-export async function sendPluginBinary(pluginId: string, channel: string, dataBase64: string): Promise<void> {
-  return invoke("send_plugin_binary", { pluginId, channel, dataBase64 });
+export async function sendPluginBinary(_pluginId: string, _channel: string, _dataBase64: string): Promise<void> {
+  return Promise.reject(new Error("Plugins are disabled in local-only mode."));
 }
 
 export interface PluginLocalFileHandle {
@@ -3510,163 +3502,149 @@ export async function subscribeConnectionIdleClosed(onEvent: (event: ConnectionI
 }
 
 export async function listJdbcDrivers(): Promise<JdbcDriverInfo[]> {
-  return invoke("list_jdbc_drivers");
+  return [];
 }
 
 export async function listJdbcMavenBundles(): Promise<JdbcMavenBundleInfo[]> {
-  return invoke("list_jdbc_maven_bundles");
+  return [];
 }
 
 export async function listJdbcLocalBundles(): Promise<JdbcLocalBundleInfo[]> {
-  return invoke("list_jdbc_local_bundles");
+  return [];
 }
 
-export async function importJdbcDrivers(paths: (string | File)[]): Promise<JdbcDriverInfo[]> {
-  if (paths.some((path) => typeof path !== "string")) {
-    throw new Error("Desktop JDBC driver import requires local file paths");
-  }
-  return invoke("import_jdbc_drivers", { paths });
+export async function importJdbcDrivers(_paths: (string | File)[]): Promise<JdbcDriverInfo[]> {
+  return Promise.reject(new Error("JDBC drivers are disabled in local-only mode."));
 }
 
-export async function installJdbcDriverFromMaven(coordinate: string, repositories: string[] = []): Promise<JdbcDriverInfo[]> {
-  return invoke("install_jdbc_driver_from_maven", {
-    request: { coordinate, repositories },
-  });
+export async function installJdbcDriverFromMaven(_coordinate: string, _repositories: string[] = []): Promise<JdbcDriverInfo[]> {
+  return Promise.reject(new Error("JDBC drivers are disabled in local-only mode."));
 }
 
 export async function installPrestoSqlJdbcDriver(): Promise<JdbcDriverInfo[]> {
-  return invoke("install_prestosql_jdbc_driver");
+  return Promise.reject(new Error("JDBC drivers are disabled in local-only mode."));
 }
 
-export async function deleteJdbcDriver(path: string): Promise<JdbcDriverInfo[]> {
-  return invoke("delete_jdbc_driver", { path });
+export async function deleteJdbcDriver(_path: string): Promise<JdbcDriverInfo[]> {
+  return [];
 }
 
-export async function deleteJdbcMavenBundle(bundleId: string): Promise<JdbcDriverInfo[]> {
-  return invoke("delete_jdbc_maven_bundle", { bundleId });
+export async function deleteJdbcMavenBundle(_bundleId: string): Promise<JdbcDriverInfo[]> {
+  return [];
 }
 
-export async function deleteJdbcLocalBundle(bundleId: string): Promise<JdbcDriverInfo[]> {
-  return invoke("delete_jdbc_local_bundle", { bundleId });
+export async function deleteJdbcLocalBundle(_bundleId: string): Promise<JdbcDriverInfo[]> {
+  return [];
 }
 
 export async function jdbcPluginStatus(): Promise<JdbcPluginStatus> {
-  return invoke("jdbc_plugin_status");
+  return { installed: false, compatible: false, plugin_version: null, min_host_version: null, max_host_version: null, latest_version: null, update_available: false, error: null } as unknown as JdbcPluginStatus;
 }
 
 export async function installJdbcPlugin(): Promise<JdbcPluginStatus> {
-  return invoke("install_jdbc_plugin");
+  return Promise.reject(new Error("JDBC plugins are disabled in local-only mode."));
 }
 
-export async function installJdbcPluginLocal(path: string | File): Promise<JdbcPluginStatus> {
-  if (typeof path !== "string") {
-    throw new Error("Desktop JDBC plugin install requires a local file path");
-  }
-  return invoke("install_jdbc_plugin_local", { path });
+export async function installJdbcPluginLocal(_path: string | File): Promise<JdbcPluginStatus> {
+  return Promise.reject(new Error("JDBC plugins are disabled in local-only mode."));
 }
 
 export async function uninstallJdbcPlugin(): Promise<JdbcPluginStatus> {
-  return invoke("uninstall_jdbc_plugin");
+  return jdbcPluginStatus();
 }
 
 export async function listInstalledAgentsLocal(): Promise<AgentDriverInfo[]> {
-  return invoke("list_installed_agents_local");
+  return [];
 }
 
-export async function listInstalledAgents(source?: UpdateDownloadSource): Promise<AgentDriverInfo[]> {
-  return invoke("list_installed_agents", { source });
+export async function listInstalledAgents(_source?: UpdateDownloadSource): Promise<AgentDriverInfo[]> {
+  return [];
 }
 
-export async function isAgentInstalled(dbType: string): Promise<boolean> {
-  return invoke("is_agent_installed", { dbType });
+export async function isAgentInstalled(_dbType: string): Promise<boolean> {
+  return false;
 }
 
 export async function getDriverStoreUsage(): Promise<DriverStoreUsage> {
-  return invoke("get_driver_store_usage");
+  return { total_bytes: 0, agents_bytes: 0, plugins_bytes: 0, cache_bytes: 0 } as unknown as DriverStoreUsage;
 }
 
 export async function clearDriverDownloadCache(): Promise<void> {
-  return invoke("clear_driver_download_cache");
+  return;
 }
 
 export async function getDriverRuntimeSummary(): Promise<DriverRuntimeSummary> {
-  return invoke("get_driver_runtime_summary");
+  return { runtimes: [] } as unknown as DriverRuntimeSummary;
 }
 
-export async function stopDriverRuntime(runtimeId: string): Promise<void> {
-  return invoke("stop_driver_runtime", { runtimeId });
+export async function stopDriverRuntime(_runtimeId: string): Promise<void> {
+  return;
 }
 
-export async function restartDriverRuntime(runtimeId: string): Promise<void> {
-  return invoke("restart_driver_runtime", { runtimeId });
+export async function restartDriverRuntime(_runtimeId: string): Promise<void> {
+  return;
 }
 
-export async function installAgent(dbType: string, source?: UpdateDownloadSource, operationId?: string): Promise<void> {
-  return invoke("install_agent", { dbType, source, operationId });
+export async function installAgent(_dbType: string, _source?: UpdateDownloadSource, _operationId?: string): Promise<void> {
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
-export async function upgradeAllAgents(source?: UpdateDownloadSource, operationId?: string): Promise<UpgradeAllAgentDriversResult> {
-  return invoke("upgrade_all_agents", { source, operationId });
+export async function upgradeAllAgents(_source?: UpdateDownloadSource, _operationId?: string): Promise<UpgradeAllAgentDriversResult> {
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
-export async function cancelAgentInstall(dbType: string, operationId?: string): Promise<void> {
-  return invoke("cancel_agent_install", { dbType, operationId });
+export async function cancelAgentInstall(_dbType: string, _operationId?: string): Promise<void> {
+  return;
 }
 
-export async function cancelAgentUpgradeAll(operationId?: string): Promise<void> {
-  return invoke("cancel_agent_upgrade_all", { operationId });
+export async function cancelAgentUpgradeAll(_operationId?: string): Promise<void> {
+  return;
 }
 
-export async function checkAgentUpdateBlockers(dbTypes: string[]): Promise<AgentUpdateBlocker[]> {
-  return invoke("check_agent_update_blockers", { dbTypes });
+export async function checkAgentUpdateBlockers(_dbTypes: string[]): Promise<AgentUpdateBlocker[]> {
+  return [];
 }
 
-export async function uninstallAgent(dbType: string): Promise<void> {
-  return invoke("uninstall_agent", { dbType });
+export async function uninstallAgent(_dbType: string): Promise<void> {
+  return;
 }
 
 export async function getAgentJavaRuntimeConfig(): Promise<JavaRuntimeConfig> {
-  return invoke("get_agent_java_runtime_config");
+  return { mode: "auto", custom_path: null } as unknown as JavaRuntimeConfig;
 }
 
-export async function setAgentJavaRuntimeConfig(config: JavaRuntimeConfig): Promise<JavaRuntimeConfig> {
-  return invoke("set_agent_java_runtime_config", { config });
+export async function setAgentJavaRuntimeConfig(_config: JavaRuntimeConfig): Promise<JavaRuntimeConfig> {
+  return getAgentJavaRuntimeConfig();
 }
 
 export async function invalidateAgentRegistryCache(): Promise<void> {
-  return invoke("invalidate_agent_registry_cache");
+  return;
 }
 
-export async function importAgentsFromZip(path: string | File, operationId?: string): Promise<AgentOfflineImportResult> {
-  if (typeof path !== "string") {
-    throw new Error("Desktop offline package import requires a local file path");
-  }
-  return invoke("import_agents_from_zip", { path, operationId });
+export async function importAgentsFromZip(_path: string | File, _operationId?: string): Promise<AgentOfflineImportResult> {
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
 export async function previewAgentOfflineExport(): Promise<AgentOfflineExportPreview> {
-  return invoke("preview_agent_offline_export");
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
-export async function exportAgentsOffline(path: string, driverKeys: string[], includeJres = true): Promise<AgentOfflineExportResult> {
-  return invoke("export_agents_offline", { path, driverKeys, includeJres });
+export async function exportAgentsOffline(_path: string, _driverKeys: string[], _includeJres = true): Promise<AgentOfflineExportResult> {
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
-export async function importAgentDriver(dbType: string, path: string | File): Promise<void> {
-  if (typeof path !== "string") {
-    throw new Error("Desktop driver import requires a local file path");
-  }
-  return invoke("import_agent_driver_cmd", { dbType, path });
+export async function importAgentDriver(_dbType: string, _path: string | File): Promise<void> {
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
 export const importAgentJar = importAgentDriver;
 
-export async function reinstallJre(jreKey?: string, source?: UpdateDownloadSource, operationId?: string): Promise<void> {
-  return invoke("reinstall_jre", { jreKey, source, operationId });
+export async function reinstallJre(_jreKey?: string, _source?: UpdateDownloadSource, _operationId?: string): Promise<void> {
+  return Promise.reject(new Error("External driver agents are disabled in local-only mode."));
 }
 
-export async function uninstallJre(jreKey: string): Promise<void> {
-  return invoke("uninstall_jre", { jreKey });
+export async function uninstallJre(_jreKey: string): Promise<void> {
+  return;
 }
 
 export async function listenAgentInstallProgress(handler: (progress: DriverInstallProgress) => void): Promise<UnlistenFn> {
@@ -3827,33 +3805,33 @@ export interface McpServerStatus {
 }
 
 export async function checkMcpServerStatus(): Promise<McpServerStatus> {
-  return invoke("check_mcp_server_status");
+  return { installed: false, installation_source: null, npm_available: false, npm_installed: false, node_path: null, node_version: null, current_version: null, latest_version: null, update_available: false, bin_path: null, install_command: "", uninstall_command: "", error: null };
 }
 
 export type McpKeychainAccess = "authorized" | "needs_authorization" | "key_missing" | "unknown" | "not_applicable";
 
 export async function checkMcpKeychainAccess(): Promise<McpKeychainAccess> {
-  return invoke("check_mcp_keychain_access");
+  return "not_applicable";
 }
 
 export async function authorizeMcpKeychain(): Promise<string> {
-  return invoke("authorize_mcp_keychain");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function installMcpServer(): Promise<string> {
-  return invoke("install_mcp_server");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function installNativeMcpServer(): Promise<string> {
-  return invoke("install_native_mcp_server");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function uninstallMcpServer(): Promise<string> {
-  return invoke("uninstall_mcp_server");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function uninstallNpmMcpServer(): Promise<string> {
-  return invoke("uninstall_npm_mcp_server");
+  return Promise.reject(new Error("MCP is disabled in local-only mode."));
 }
 
 export async function checkForUpdates(_locale?: string, _source?: UpdateDownloadSource, _channel: UpdateChannel = "stable"): Promise<UpdateInfo> {
@@ -3873,27 +3851,27 @@ export async function fetchChangelogRelease(_lang: string | undefined, _tag: str
 }
 
 export async function getSystemProxyUrl(): Promise<string | null> {
-  return invoke("get_system_proxy_url");
+  return null;
 }
 
-export async function downloadUpdate(source: UpdateDownloadSource, latestVersion: string, attemptId: string, releaseNotes?: string, channel: UpdateChannel = "stable", releaseTag?: string): Promise<DownloadedUpdate> {
-  return invoke("download_update", { source, channel, latestVersion, attemptId, releaseNotes, releaseTag });
+export async function downloadUpdate(_source: UpdateDownloadSource, _latestVersion: string, _attemptId: string, _releaseNotes?: string, _channel: UpdateChannel = "stable", _releaseTag?: string): Promise<DownloadedUpdate> {
+  return Promise.reject(new Error("Updates are disabled in local-only mode."));
 }
 
 export async function cancelUpdateDownload(): Promise<void> {
-  return invoke("cancel_update_download");
+  return;
 }
 
 export async function getDownloadedUpdate(): Promise<DownloadedUpdate | null> {
-  return invoke("get_downloaded_update");
+  return null;
 }
 
-export async function discardDownloadedUpdate(cacheId: string): Promise<void> {
-  return invoke("discard_downloaded_update", { cacheId });
+export async function discardDownloadedUpdate(_cacheId: string): Promise<void> {
+  return;
 }
 
-export async function installDownloadedUpdate(cacheId: string, expectedVersion: string): Promise<void> {
-  return invoke("install_downloaded_update", { cacheId, expectedVersion });
+export async function installDownloadedUpdate(_cacheId: string, _expectedVersion: string): Promise<void> {
+  return Promise.reject(new Error("Updates are disabled in local-only mode."));
 }
 
 export async function relaunchApp(): Promise<void> {
