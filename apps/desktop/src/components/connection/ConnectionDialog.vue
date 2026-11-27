@@ -3948,7 +3948,7 @@ function jdbcProductCategory(profileId: string): ConnectionProfileCategory {
 
 // `influxdb3` is presented as a version option inside the InfluxDB card
 // (see the version <Select> below), not as a standalone picker entry.
-const LOCAL_ONLY_ALLOWED_DB_TYPES = new Set<string>(["postgres", "mysql", "mariadb", "sqlite", "sqlserver", "mongodb", "redis", "elasticsearch", "clickhouse"]);
+const LOCAL_ONLY_ALLOWED_DB_TYPES = new Set<string>(["postgres", "mysql", "mariadb", "sqlite", "sqlserver", "mongodb", "redis", "elasticsearch", "clickhouse", "kafka", "rabbitmq"]);
 const dbOptions: DbOption[] = CONNECTION_PICKER_OPTIONS.filter((option) => LOCAL_ONLY_ALLOWED_DB_TYPES.has(option.value));
 
 const dbCategoryDefinitions = dbCategoryMetadata.map((category) => ({

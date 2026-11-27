@@ -16,6 +16,8 @@
     <img src="https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white" alt="Redis" />
     <img src="https://img.shields.io/badge/Elasticsearch-005571?logo=elasticsearch&logoColor=white" alt="Elasticsearch" />
     <img src="https://img.shields.io/badge/ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse" />
+    <img src="https://img.shields.io/badge/Apache%20Kafka-231F20?logo=apachekafka&logoColor=white" alt="Apache Kafka" />
+    <img src="https://img.shields.io/badge/RabbitMQ-FF6600?logo=rabbitmq&logoColor=white" alt="RabbitMQ" />
   </p>
 
   <p>
@@ -51,6 +53,8 @@ DBX connects directly to these database engines:
 - Redis
 - Elasticsearch
 - ClickHouse
+- Apache Kafka
+- RabbitMQ
 
 ## Features
 
@@ -103,6 +107,7 @@ You can move, compare, and export data with these tools:
 
 - **Redis browser**: search keys by pattern, run commands, change TTL values, and inspect String, Hash, List, Set, ZSet, and Stream data.
 - **MongoDB browser**: create, read, update, and delete documents with pagination, and connect with replica set URLs.
+- **Message queue console**: inspect topics, queues, consumer groups, and messages on Apache Kafka and RabbitMQ.
 
 ### Security and Connectivity
 

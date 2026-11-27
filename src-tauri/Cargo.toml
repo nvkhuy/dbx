@@ -13,7 +13,7 @@ name = "dbx_lib"
 crate-type = ["rlib"]
 
 [features]
-default = ["sqlite-multiple-ciphers", "system-fonts", "os-keyring", "sqlserver-native-attention"]
+default = ["sqlite-multiple-ciphers", "system-fonts", "os-keyring", "sqlserver-native-attention", "mq-admin"]
 custom-protocol = ["tauri/custom-protocol"]
 duckdb-sidecar = ["dbx-core/duckdb-sidecar"]
 os-keyring = ["dbx-core/os-keyring"]
