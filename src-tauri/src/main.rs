@@ -7,5 +7,5 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     gtk::glib::set_prgname(Some("DBX"));
-    dbx_lib::run();
+    dbx_lib::run(tauri::generate_context!());
 }

@@ -55,7 +55,6 @@ pub use credential_reset::{CredentialResetFailure, CredentialResetPreparation, C
 const SSH_TUNNEL_SECRET_PREFIX: &str = "ssh_tunnels.";
 const TRANSPORT_LAYER_SECRET_PREFIX: &str = "transport_layers.";
 const URL_PARAMS_SECRET_KEY: &str = "url_params";
-const AI_SECRET_NAMESPACE_PREFIX: &str = "ai_config.";
 const TUNNEL_SECRET_NAMESPACE_PREFIX: &str = "tunnel_profile.";
 const CONFIG_SECRET_BLOB_KEY: &str = "config";
 pub(crate) const GLOBAL_SECRET_NAMESPACE: &str = "dbx.global";
@@ -86,10 +85,6 @@ const SQL_FILE_UPLOAD_MAX_MB_KEY: &str = "sql_file_upload_max_mb";
 /// list is the single source: a plugin contributes AI tools only after the
 /// user enabled it in the Plugin Center.
 const AI_PLUGIN_TOOL_PLUGINS_KEY: &str = "ai_plugin_tool_plugins";
-/// Plugin ids the user explicitly turned off in the Plugin Center; they stay
-/// excluded even if they reappear on the opt-in list, so a revocation
-/// survives restarts and plugin updates.
-const AI_PLUGIN_TOOL_DISABLED_PLUGINS_KEY: &str = "ai_plugin_tool_disabled_plugins";
 /// `{ pluginId: PluginMcpGrant }` — the user's decisions about a plugin's
 /// tools on the external `dbx` MCP server. Absent entries fall back to the
 /// manifest declaration (see `dbx_core::ai::plugin_mcp`).
@@ -97,11 +92,6 @@ const PLUGIN_MCP_GRANTS_KEY: &str = "plugin_mcp_grants";
 /// `{ pluginId: [connectionId, ...] }` — connections a plugin may read through
 /// the `host.data:read` Host API. Written only after an explicit user consent.
 const PLUGIN_DATA_GRANTS_KEY: &str = "plugin_data_grants";
-/// Upper bound for one plugin's persisted data grants; consent is per
-/// connection, so a legitimate plugin never approaches it.
-const MAX_PLUGIN_DATA_GRANTS_PER_PLUGIN: usize = 512;
-const APP_STATE_AI_GLOBAL_INSTRUCTIONS_KEY: &str = "ai_global_custom_instructions";
-const APP_STATE_AI_CHAT_SELECTION_KEY: &str = "ai_chat_selection_v1";
 // Keep the existing key so previously persisted publish records remain readable.
 const MQTT_MESSAGE_HISTORY_STATE_KEY_PREFIX: &str = "mqtt.sent_history.";
 #[cfg(feature = "mq-admin")]
@@ -121,8 +111,6 @@ fn mqtt_history_message_identity(message: &MqttMessage) -> (String, String, Opti
         message.received_at_ms,
     )
 }
-const SNIPPET_SYNC_IDS_KEY: &str = "snippet_sync_ids";
-const SNIPPET_PENDING_CLEANUPS_KEY: &str = "snippet_pending_legacy_cleanups";
 const USER_DATA_TABLES: &[&str] = &[
     "connections",
     "connection_secrets",
@@ -3259,34 +3247,6 @@ fn write_app_settings_map(
         .map_err(|e| e.to_string())
 }
 
-/// Reads a JSON string array setting, dropping blanks and duplicates so a
-/// hand-edited or partially written value can never widen a permission list.
-fn normalized_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
-    let mut values: Vec<String> = value
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    values.sort();
-    values.dedup();
-    values
-}
-
-fn normalized_setting_id(value: &str, label: &str) -> Result<String, String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 256 {
-        return Err(format!("A valid {label} is required"));
-    }
-    Ok(trimmed.to_string())
-}
-
 impl Storage {
     pub async fn save_history_entry(&self, entry: &HistoryEntry) -> Result<(), String> {
         let entry = entry.clone();
@@ -4792,24 +4752,6 @@ impl Storage {
     }
 }
 
-// AI Conversations
-
-// Terminal runs beyond this many per conversation are pruned on every AI save.
-// Only the newest terminal run per conversation is ever read at recovery (it
-// drives the history row's status badge after a restart); the older ones are
-// pure, unbounded storage + startup-load growth.
-const KEEP_TERMINAL_AI_RUNS_PER_CONVERSATION: i64 = 2;
-
-/// Caps each conversation's terminal run history. `save_ai_run` /
-/// `save_ai_run_state` persist every run unconditionally and `load_ai_runs`
-/// loads the whole table at startup, so without this cap repeated completed/
-/// failed/cancelled runs grow SQLite storage and recovery work forever. The
-/// frontend recovery loop dedups to the newest run per conversation, so keeping
-/// the newest few terminal runs preserves the row status badge exactly while
-/// bounding the table. Non-terminal statuses (preparing/queued/running/
-/// awaiting_write_confirmation/pending_recoverable) are never touched - they
-/// are the recovery payload.
-
 /// Connection metadata with every field managed by the secret store removed.
 pub fn sanitized_connection_config(config: &ConnectionConfig) -> ConnectionConfig {
     let mut sanitized = config.clone().canonicalized();
@@ -4991,60 +4933,6 @@ async fn load_plugin_connection_secrets(
             Ok(secrets)
         })
         .await
-}
-
-fn insert_connection_copy_next_to_source(entries: &mut Vec<serde_json::Value>, source_id: &str, copy_id: &str) -> bool {
-    let mut index = 0;
-    while index < entries.len() {
-        let entry_type = entries[index].get("type").and_then(serde_json::Value::as_str);
-        if entry_type == Some("connection")
-            && entries[index].get("id").and_then(serde_json::Value::as_str) == Some(source_id)
-        {
-            entries.insert(index + 1, serde_json::json!({ "type": "connection", "id": copy_id }));
-            return true;
-        }
-        if entry_type == Some("group") {
-            if let Some(children) = entries[index].get_mut("children").and_then(serde_json::Value::as_array_mut) {
-                if insert_connection_copy_next_to_source(children, source_id, copy_id) {
-                    return true;
-                }
-            } else if let Some(connection_ids) =
-                entries[index].get_mut("connectionIds").and_then(serde_json::Value::as_array_mut)
-            {
-                if let Some(source_index) = connection_ids.iter().position(|id| id.as_str() == Some(source_id)) {
-                    connection_ids.insert(source_index + 1, serde_json::Value::String(copy_id.to_string()));
-                    return true;
-                }
-            }
-        }
-        index += 1;
-    }
-    false
-}
-
-fn copy_sidebar_layout_entry_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    source_id: &str,
-    copy_id: &str,
-) -> Result<(), String> {
-    let Some(layout_json) = tx
-        .query_row("SELECT layout_json FROM sidebar_layout WHERE id = 1", [], |row| row.get::<_, String>(0))
-        .optional()
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(());
-    };
-    let mut layout: serde_json::Value = serde_json::from_str(&layout_json).map_err(|error| error.to_string())?;
-    let Some(order) = layout.get_mut("order").and_then(serde_json::Value::as_array_mut) else {
-        return Err("INVALID_SIDEBAR_LAYOUT: sidebar order is not an array".to_string());
-    };
-    if !insert_connection_copy_next_to_source(order, source_id, copy_id) {
-        order.push(serde_json::json!({ "type": "connection", "id": copy_id }));
-    }
-    let updated = serde_json::to_string(&layout).map_err(|error| error.to_string())?;
-    tx.execute("UPDATE sidebar_layout SET layout_json = ?1 WHERE id = 1", [updated])
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
 
 fn preserve_unreadable_connections_for_replacement(
@@ -7143,334 +7031,8 @@ fn persist_secret_in_tx(
     Ok(())
 }
 
-fn apply_sync_connections_in_tx(
-    tx: &Transaction<'_>,
-    codec: &SecretCodec,
-    configs: &[ConnectionConfig],
-    merge_existing: bool,
-) -> Result<(), String> {
-    let mut retained_ids = if merge_existing {
-        Vec::new()
-    } else {
-        let replacement_ids = configs.iter().map(|config| config.id.clone()).collect::<HashSet<_>>();
-        preserve_unreadable_connections_for_replacement(tx, &replacement_ids)?
-    };
-    for config in configs {
-        let config = config.canonicalized();
-        if is_rocketmq_connection(&config)
-            && (!config.save_password
-                || mq_auth_object(config.external_config.as_ref()).and_then(mq_auth_kind) == Some("none"))
-        {
-            delete_secret_prefix_in_tx(tx, &config.id, MQ_AUTH_SECRET_PREFIX)?;
-        }
-        if !config.save_password && !merge_existing {
-            persist_secret_in_tx(tx, codec, &config.id, "password", "")?;
-            delete_secret_prefix_in_tx(tx, &config.id, NACOS_AUTH_SECRET_PREFIX)?;
-        }
-        if let Some(url_params) = &config.url_params {
-            if !connection_secret_in_tx_exists(tx, &config.id, URL_PARAMS_SECRET_KEY)? {
-                persist_secret_in_tx(tx, codec, &config.id, URL_PARAMS_SECRET_KEY, url_params)?;
-            }
-        }
-        let sanitized = sanitized_connection_config(&config);
-        let json = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
-        tx.execute("INSERT OR REPLACE INTO connections (id, config_json) VALUES (?1, ?2)", params![config.id, json])
-            .map_err(|e| e.to_string())?;
-    }
-    retained_ids.extend(configs.iter().map(|config| config.id.clone()));
-    if merge_existing {
-        Ok(())
-    } else {
-        delete_unreferenced_connection_secrets_in_tx(tx, &retained_ids)
-    }
-}
-
-fn clear_sync_connection_secrets_in_tx(
-    tx: &Transaction<'_>,
-    connection_ids: &[String],
-    preserve_connection_strings: &[String],
-    preserve_plugin_secrets: bool,
-) -> Result<(), String> {
-    let preserve_connection_strings = preserve_connection_strings.iter().map(String::as_str).collect::<HashSet<_>>();
-    for connection_id in connection_ids {
-        let preserve_connection_string = preserve_connection_strings.contains(connection_id.as_str());
-        if preserve_plugin_secrets && preserve_connection_string {
-            tx.execute(
-                "DELETE FROM connection_secrets
-                 WHERE connection_id = ?1
-                   AND key NOT LIKE 'plugin_connection.%'
-                   AND key <> 'connection_string'",
-                [connection_id],
-            )
-            .map_err(|e| e.to_string())?;
-        } else if preserve_plugin_secrets {
-            tx.execute(
-                "DELETE FROM connection_secrets
-                 WHERE connection_id = ?1
-                   AND key NOT LIKE 'plugin_connection.%'",
-                [connection_id],
-            )
-            .map_err(|e| e.to_string())?;
-        } else if preserve_connection_string {
-            tx.execute(
-                "DELETE FROM connection_secrets WHERE connection_id = ?1 AND key <> 'connection_string'",
-                [connection_id],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            tx.execute("DELETE FROM connection_secrets WHERE connection_id = ?1", [connection_id])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-fn apply_sync_tunnel_profiles_in_tx(
-    tx: &Transaction<'_>,
-    codec: &SecretCodec,
-    profiles: &[TransportLayerConfig],
-    secret_profiles: Option<&[TransportLayerConfig]>,
-    merge_existing: bool,
-) -> Result<(), String> {
-    let mut existing = HashMap::<String, TransportLayerConfig>::new();
-    let mut statement = tx.prepare("SELECT id, config_json FROM tunnel_profiles").map_err(|e| e.to_string())?;
-    let rows = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?;
-    for row in rows {
-        let (id, json) = row.map_err(|e| e.to_string())?;
-        let mut profile: TransportLayerConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-        let namespace = format!("{TUNNEL_SECRET_NAMESPACE_PREFIX}{id}");
-        if let Some(blob) = get_secret_in_tx(tx, codec, &namespace, CONFIG_SECRET_BLOB_KEY)? {
-            let stored: TransportLayerConfig = serde_json::from_str(&blob).map_err(|e| e.to_string())?;
-            merge_missing_tunnel_profile_secrets(&mut profile, &stored);
-        }
-        existing.insert(id, profile);
-    }
-    drop(statement);
-
-    let mut full_by_id = HashMap::new();
-    if let Some(secret_profiles) = secret_profiles {
-        for profile in secret_profiles {
-            full_by_id.insert(profile.id().to_string(), profile.clone());
-        }
-    }
-    let mut effective = Vec::with_capacity(profiles.len());
-    for profile in profiles {
-        let (mut profile, has_synced_secrets) = match full_by_id.remove(profile.id()) {
-            Some(profile) => (profile, true),
-            None => (profile.clone(), false),
-        };
-        if let Some(previous) = existing.get(profile.id()) {
-            preserve_tunnel_profile_local_paths(&mut profile, previous);
-        }
-        if !has_synced_secrets {
-            if let Some(previous) = existing.get(profile.id()) {
-                merge_missing_tunnel_profile_secrets(&mut profile, previous);
-            }
-        }
-        effective.push(profile);
-    }
-
-    if !merge_existing {
-        tx.execute("DELETE FROM tunnel_profiles", []).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM connection_secrets WHERE connection_id LIKE 'tunnel_profile.%'", [])
-            .map_err(|e| e.to_string())?;
-    }
-    for profile in effective {
-        if merge_existing {
-            tx.execute(
-                "DELETE FROM connection_secrets WHERE connection_id = ?1",
-                [format!("{TUNNEL_SECRET_NAMESPACE_PREFIX}{}", profile.id())],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let mut sanitized = profile.clone();
-        sanitized.scrub_secrets();
-        let json = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO tunnel_profiles (id, config_json) VALUES (?1, ?2) \
-             ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json",
-            params![profile.id(), json],
-        )
-        .map_err(|e| e.to_string())?;
-        if sanitized != profile {
-            persist_secret_in_tx(
-                tx,
-                codec,
-                &format!("{TUNNEL_SECRET_NAMESPACE_PREFIX}{}", profile.id()),
-                CONFIG_SECRET_BLOB_KEY,
-                &serde_json::to_string(&profile).map_err(|e| e.to_string())?,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn preserve_tunnel_profile_local_paths(remote: &mut TransportLayerConfig, local: &TransportLayerConfig) {
-    if let (TransportLayerConfig::Ssh(remote), TransportLayerConfig::Ssh(local)) = (remote, local) {
-        if remote.key_path.is_empty() {
-            remote.key_path.clone_from(&local.key_path);
-        }
-        if remote.ssh_agent_sock_path.is_empty() {
-            remote.ssh_agent_sock_path.clone_from(&local.ssh_agent_sock_path);
-        }
-    }
-}
-
-fn update_app_settings_key_in_tx(tx: &Transaction<'_>, key: &str, value: serde_json::Value) -> Result<(), String> {
-    let current: Option<String> = tx
-        .query_row("SELECT settings_json FROM app_settings WHERE id = 1", [], |row| row.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let mut settings = current
-        .map(|json| {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json).map_err(|e| e.to_string())
-        })
-        .transpose()?
-        .unwrap_or_default();
-    settings.insert(key.to_string(), value);
-    tx.execute(
-        "INSERT OR REPLACE INTO app_settings (id, settings_json) VALUES (1, ?1)",
-        [serde_json::Value::Object(settings).to_string()],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-fn merge_json_object_fields(
-    local: serde_json::Value,
-    remote: serde_json::Value,
-    selected_keys: Option<&[String]>,
-) -> serde_json::Value {
-    let Some(remote) = remote.as_object() else { return remote };
-    let mut merged = local.as_object().cloned().unwrap_or_default();
-    for (key, value) in remote {
-        if selected_keys.is_some_and(|keys| !keys.iter().any(|selected| selected == key)) {
-            continue;
-        }
-        merged.insert(key.clone(), value.clone());
-    }
-    serde_json::Value::Object(merged)
-}
-
 fn is_app_theme_mode(mode: &str) -> bool {
     matches!(mode, "light" | "dark" | "system" | "soft-light" | "soft-dark" | "soft-system")
-}
-
-fn apply_desktop_settings_in_tx(
-    tx: &Transaction<'_>,
-    settings: &DesktopSettings,
-    selected_keys: Option<&[String]>,
-) -> Result<(), String> {
-    let mut values = serde_json::Map::new();
-    values.insert(
-        "linux_floating_frame_enabled".to_string(),
-        serde_json::Value::Bool(settings.linux_floating_frame_enabled),
-    );
-    values.insert("show_tray_icon".to_string(), serde_json::Value::Bool(settings.show_tray_icon));
-    values.insert("icon_theme".to_string(), serde_json::to_value(settings.icon_theme).map_err(|e| e.to_string())?);
-    values.insert("quit_on_close".to_string(), serde_json::Value::Bool(settings.quit_on_close));
-    values.insert("close_action_prompted".to_string(), serde_json::Value::Bool(settings.close_action_prompted));
-    values.insert("debug_logging_enabled".to_string(), serde_json::Value::Bool(settings.debug_logging_enabled));
-    values.insert(
-        "metadata_cache_max_memory_mb".to_string(),
-        serde_json::Value::Number(serde_json::Number::from(normalize_metadata_cache_max_memory_mb(
-            settings.metadata_cache_max_memory_mb,
-        ))),
-    );
-    values.insert(
-        "duckdb_worker_process_isolation".to_string(),
-        serde_json::Value::Bool(settings.duckdb_worker_process_isolation),
-    );
-    values.insert(
-        "duckdb_worker_max_processes".to_string(),
-        serde_json::Value::Number(serde_json::Number::from(normalize_duckdb_worker_max_processes(
-            settings.duckdb_worker_max_processes,
-        ))),
-    );
-    values.insert(
-        "sidebar_table_page_size".to_string(),
-        serde_json::Value::Number(serde_json::Number::from(settings.sidebar_table_page_size)),
-    );
-    let optional_dirs = [
-        ("saved_sql_sync_dir", settings.saved_sql_sync_dir.as_ref()),
-        ("driver_store_dir", settings.driver_store_dir.as_ref()),
-        ("plugin_store_dir", settings.plugin_store_dir.as_ref()),
-        ("agent_store_dir", settings.agent_store_dir.as_ref()),
-    ];
-    for (key, value) in optional_dirs {
-        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-            values.insert(key.to_string(), serde_json::Value::String(value.clone()));
-        } else {
-            values.insert(key.to_string(), serde_json::Value::Null);
-        }
-    }
-    let current: Option<String> = tx
-        .query_row("SELECT settings_json FROM app_settings WHERE id = 1", [], |row| row.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let mut merged = current
-        .map(|json| {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json).map_err(|e| e.to_string())
-        })
-        .transpose()?
-        .unwrap_or_default();
-    for (key, value) in values {
-        if selected_keys.is_some_and(|keys| !keys.iter().any(|selected| selected == &key)) {
-            continue;
-        }
-        merged.insert(key, value);
-    }
-    let theme = settings.app_theme_mode.as_deref().filter(|mode| is_app_theme_mode(mode));
-    if let Some(theme) =
-        theme.filter(|_| selected_keys.is_none_or(|keys| keys.iter().any(|key| key == "app_theme_mode")))
-    {
-        let previous = merged.remove(APP_APPEARANCE_SETTINGS_KEY).unwrap_or_default();
-        let appearance = merge_json_object_fields(previous, serde_json::json!({"themeMode": theme}), None);
-        merged.insert(APP_APPEARANCE_SETTINGS_KEY.to_string(), appearance);
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO app_settings (id, settings_json) VALUES (1, ?1)",
-        [serde_json::Value::Object(merged).to_string()],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-fn apply_saved_sql_in_tx(tx: &Transaction<'_>, library: &SavedSqlLibrary, merge_existing: bool) -> Result<(), String> {
-    let mut folder_ids = HashSet::with_capacity(library.folders.len());
-    for folder in &library.folders {
-        if !folder_ids.insert(folder.id.as_str()) {
-            return Err(format!("duplicate saved SQL folder id: {}", folder.id));
-        }
-    }
-    let mut file_ids = HashSet::with_capacity(library.files.len());
-    for file in &library.files {
-        if !file_ids.insert(file.id.as_str()) {
-            return Err(format!("duplicate saved SQL file id: {}", file.id));
-        }
-    }
-
-    if !merge_existing {
-        tx.execute("DELETE FROM saved_sql_files", []).map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM saved_sql_folders", []).map_err(|e| e.to_string())?;
-    }
-    for folder in &library.folders {
-        tx.execute(
-            "INSERT OR REPLACE INTO saved_sql_folders (id, connection_id, parent_folder_id, name, order_index, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![folder.id, folder.connection_id, folder.parent_folder_id, folder.name, folder.order_index, folder.created_at, folder.updated_at],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    for file in &library.files {
-        tx.execute(
-            "INSERT INTO saved_sql_files (id, connection_id, folder_id, name, database_name, catalog_name, schema_name, sql_text, order_index, open_count, opened_at, created_at, updated_at, is_default_query) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id=excluded.connection_id, folder_id=excluded.folder_id, name=excluded.name, database_name=excluded.database_name, catalog_name=excluded.catalog_name, schema_name=excluded.schema_name, sql_text=excluded.sql_text, order_index=excluded.order_index, open_count=excluded.open_count, opened_at=excluded.opened_at, created_at=excluded.created_at, updated_at=excluded.updated_at, is_default_query=excluded.is_default_query",
-            params![file.id, file.connection_id, file.folder_id, file.name, file.database, file.catalog, file.schema, file.sql, file.order_index, file.open_count, file.opened_at, file.created_at, file.updated_at, file.is_default_query],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 fn persist_mq_auth_secrets_in_tx(
@@ -7848,6 +7410,7 @@ fn mq_token_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::
     })
 }
 
+#[cfg(feature = "mq-admin")]
 fn map_from_sql_err(err: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
 }

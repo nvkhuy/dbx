@@ -47,6 +47,11 @@ mysql_async = { git = "https://github.com/t8y2/mysql_async.git", rev = "4cd84d86
 # is available in upstream tiberius.
 tiberius = { path = "vendor/tiberius" }
 
+[profile.dev]
+split-debuginfo = "unpacked"
+incremental = true
+codegen-units = 16
+
 [profile.dev.package."*"]
 # Dependencies are never breakpoint-inspected in dev; line tables keep
 # backtraces resolvable while shrinking dev/test build time and artifacts.
@@ -55,6 +60,7 @@ debug = "line-tables-only"
 [profile.release]
 panic = "abort"
 strip = true
-lto = true
-codegen-units = 1
+lto = false
+incremental = true
+codegen-units = 16
 opt-level = "s"

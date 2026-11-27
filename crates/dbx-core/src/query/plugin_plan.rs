@@ -33,10 +33,6 @@ use super::{execute_sql_statement_with_options_typed, QueryExecutionMode, QueryE
 /// The only plan mode this API serves. Actual plans execute the statement, so an
 /// unknown mode is rejected outright rather than silently downgraded.
 pub const PLUGIN_PLAN_MODE_ESTIMATED: &str = "estimated";
-/// The agent-runtime mode that asks for an estimated plan. Kept separate from
-/// the Host API `mode` vocabulary: `autotrace` (Dameng actual plan) is
-/// deliberately never requested here.
-const AGENT_EXPLAIN_MODE: &str = "explain";
 
 /// Host-wide ceiling for a plugin-requested `timeoutMs`; reported as
 /// `limits.maxTimeoutMs`. A connection's own query timeout can clamp it further.

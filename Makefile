@@ -73,14 +73,20 @@ package: node_modules/.modules.yaml
 
 app: package
 
-install-app: package
+install-app: node_modules/.modules.yaml
+	rm -rf target/release/bundle
+	node scripts/sync-connection-types.mjs
+	caffeinate -i ./node_modules/.bin/tauri build --bundles app
 	@if [ ! -d "target/release/bundle/macos/DBX.app" ]; then \
 		echo "Error: target/release/bundle/macos/DBX.app not found."; \
 		exit 1; \
 	fi
 	rm -rf /Applications/DBX.app
 	cp -R target/release/bundle/macos/DBX.app /Applications/DBX.app
-	@echo "Installed /Applications/DBX.app"
+	rm -rf target/release/bundle
+	touch /Applications/DBX.app
+	@echo "Installed /Applications/DBX.app (bundle staging cleaned)."
+	@echo "If DBX is currently open, quit (Cmd+Q) and reopen it to use the new build."
 
 check-rust:
 	cargo check -p dbx

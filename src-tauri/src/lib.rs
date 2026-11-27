@@ -8,7 +8,6 @@ mod macos_app_delegate;
 #[cfg(target_os = "macos")]
 mod macos_escape_guard;
 mod migration_gate;
-mod models;
 mod promoted_build;
 #[cfg(any(target_os = "windows", test))]
 mod startup_messages;
@@ -1968,8 +1967,7 @@ fn route_external_commands(
     dbx_tauri_schema::route(main_handler)
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+pub fn run(context: tauri::Context) {
     // WebView2 warm-up child mode: when a compatibility profile asks for a
     // preflight, the parent re-launches this executable with
     // DBX_WEBVIEW2_PREFLIGHT_CHILD=1. The child only creates and releases a
@@ -2060,7 +2058,6 @@ pub fn run() {
 
     let startup_begin = Instant::now();
 
-    let context = tauri::generate_context!();
     let default_data_dir = dirs::data_dir().expect("Failed to resolve app data dir").join(&context.config().identifier);
     let mut data_dir_resolution = data_dir::resolve_data_dir_with_mode(default_data_dir);
     data_dir_resolution.prepare().expect("Failed to prepare app data dir");

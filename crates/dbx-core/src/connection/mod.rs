@@ -25,7 +25,7 @@ use crate::agent_connection::{
     pick_legacy_postgres_like_database, should_retry_mongo_with_legacy_driver, trino_like_jdbc_connection_string,
     with_zookeeper_endpoint_routes, zookeeper_connection_endpoints, zookeeper_endpoint_address, AgentSessionRole,
 };
-use crate::agent_manager::{AgentManager, JavaRuntimeMode, DEFAULT_JRE_KEY};
+use crate::agent_manager::AgentManager;
 use crate::agent_recovery::{RecoveryDecision, RecoveryPolicy, RecoveryScope};
 use crate::database_capabilities;
 use crate::db;
@@ -8493,47 +8493,10 @@ fn normalize_client_session_id(client_session_id: Option<&str>) -> Option<String
     client_session_id.map(str::trim).filter(|session| !session.is_empty()).map(|session| session.replace(':', "_"))
 }
 
-fn is_embedded_h2_jdbc(config: &ConnectionConfig) -> bool {
-    if config.db_type != DatabaseType::Jdbc {
-        return false;
-    }
-    let Some(url) = config.connection_string.as_deref() else { return false };
-    let normalized = url.trim().to_ascii_lowercase();
-    let Some(location) = normalized.strip_prefix("jdbc:h2:") else { return false };
-    !location.starts_with("tcp:")
-        && !location.starts_with("ssl:")
-        && !location.starts_with("mem:")
-        && !location.is_empty()
-}
-
-/// Derby boots an embedded file database at most once per JVM, so the metadata
-/// and query sessions must live in one shared runtime just like embedded H2
-/// (#14912). Network (`jdbc:derby://`) and in-memory URLs have no file lock and
-/// keep their dedicated processes.
-fn is_embedded_derby_jdbc(config: &ConnectionConfig) -> bool {
-    if config.db_type != DatabaseType::Jdbc {
-        return false;
-    }
-    let Some(url) = config.connection_string.as_deref() else { return false };
-    let normalized = url.trim().to_ascii_lowercase();
-    let Some(location) = normalized.strip_prefix("jdbc:derby:") else { return false };
-    !location.starts_with("//") && !location.starts_with("memory:") && !location.is_empty()
-}
-
-/// Embedded file engines whose boot lock forces every logical session into one
-/// JVM; the runtime key still scopes by driver class, jar paths and Java
-/// options, so unrelated drivers and options never share a process.
-fn uses_shared_embedded_jdbc_runtime(config: &ConnectionConfig) -> bool {
-    is_embedded_h2_jdbc(config) || is_embedded_derby_jdbc(config)
-}
-
 fn is_postgres_jdbc(config: &ConnectionConfig) -> bool {
     config.db_type == DatabaseType::Jdbc
         && config.connection_string.as_deref().is_some_and(|url| url.trim().starts_with("jdbc:postgresql:"))
 }
-
-#[cfg(all(test, unix))]
-mod h2_jdbc_tests;
 
 #[cfg(all(test, unix))]
 mod postgres_jdbc_tests;
@@ -9113,10 +9076,6 @@ pub fn agent_connect_timeout(config: &ConnectionConfig) -> std::time::Duration {
         DEFAULT_AGENT_CONNECT_TIMEOUT_SECS
     };
     std::time::Duration::from_secs(config.effective_connect_timeout_secs().max(min_timeout))
-}
-
-fn external_driver_connect_timeout(config: &ConnectionConfig) -> std::time::Duration {
-    agent_connect_timeout(config)
 }
 
 fn native_postgres_url_config(config: &ConnectionConfig) -> Option<ConnectionConfig> {
