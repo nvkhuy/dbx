@@ -1076,8 +1076,14 @@ mod tests {
         block_home: bool,
         block_auth: bool,
     ) -> (u16, russh::keys::ssh_key::PublicKey, WorkerSshEvents, tokio::task::JoinHandle<()>) {
-        let pem = openssl::rsa::Rsa::generate(2048).unwrap().private_key_to_pem().unwrap();
-        let key = russh::keys::decode_secret_key(std::str::from_utf8(&pem).unwrap(), None).unwrap();
+        const TEST_SERVER_KEY_PEM: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACAVDlhwKBk+QMZN+WNAUKL6qLr3hf3S5p1TdSK4hMhLxwAAAJD9wI28/cCN
+vAAAAAtzc2gtZWQyNTUxOQAAACAVDlhwKBk+QMZN+WNAUKL6qLr3hf3S5p1TdSK4hMhLxw
+AAAEDxqdMQX37UdhziSi5Br3kyRM/Xrpo9ZcXoguYkeogq0hUOWHAoGT5Axk35Y0BQovqo
+uveF/dLmnVN1IriEyEvHAAAACGRieC10ZXN0AQIDBAU=
+-----END OPENSSH PRIVATE KEY-----"#;
+        let key = russh::keys::decode_secret_key(TEST_SERVER_KEY_PEM, None).unwrap();
         let public_key = key.public_key().clone();
         let config = Arc::new(server::Config { keys: vec![key], ..Default::default() });
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

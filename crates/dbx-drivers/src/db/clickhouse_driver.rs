@@ -981,8 +981,10 @@ mod tests {
         socket.write_all(response.as_bytes()).await.unwrap();
     }
 
+    #[cfg(feature = "postgres-legacy-tls")]
     const PROXY_TLS_HOST: &str = "clickhouse.proxy.test";
 
+    #[cfg(feature = "postgres-legacy-tls")]
     fn proxy_test_tls_acceptor(certificate_host: &str) -> (openssl::ssl::SslAcceptor, tempfile::NamedTempFile) {
         use openssl::asn1::Asn1Time;
         use openssl::bn::BigNum;
@@ -1049,6 +1051,7 @@ mod tests {
         (acceptor.build(), ca_file)
     }
 
+    #[cfg(feature = "postgres-legacy-tls")]
     async fn check_https_proxy(
         proxy_type: &'static str,
         credentials: Option<(&'static str, &'static str)>,
@@ -1147,21 +1150,25 @@ mod tests {
         result
     }
 
+    #[cfg(feature = "postgres-legacy-tls")]
     #[tokio::test]
     async fn socks5_https_proxy_preserves_sni_and_remote_dns() {
         check_https_proxy("socks5h", None, 443, PROXY_TLS_HOST).await.unwrap();
     }
 
+    #[cfg(feature = "postgres-legacy-tls")]
     #[tokio::test]
     async fn authenticated_socks5_https_proxy_preserves_authority() {
         check_https_proxy("socks5h", Some(("proxy:user", "p@ss/word#")), 8443, PROXY_TLS_HOST).await.unwrap();
     }
 
+    #[cfg(feature = "postgres-legacy-tls")]
     #[tokio::test]
     async fn authenticated_http_connect_preserves_sni_and_authority() {
         check_https_proxy("http", Some(("proxy-user", "p@ss/word#")), 8443, PROXY_TLS_HOST).await.unwrap();
     }
 
+    #[cfg(feature = "postgres-legacy-tls")]
     #[tokio::test]
     async fn socks5_https_proxy_rejects_mismatched_certificate_hostname() {
         assert!(check_https_proxy("socks5h", None, 443, "wrong.proxy.test").await.is_err());

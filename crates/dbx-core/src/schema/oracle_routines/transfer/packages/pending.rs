@@ -1,18 +1,18 @@
 use super::super::super::references::{CatalogReadProof, PlannedRelation};
 use super::*;
-use crate::data::transfer::{TransferObjectOutcome, TransferProgress, TransferStatus};
+use crate::transfer_types::{TransferObjectOutcome, TransferProgress, TransferStatus};
 
-pub(crate) enum PackageTransfer<'a> {
+pub enum PackageTransfer<'a> {
     Approved(ApprovedPackageTransfer<'a>),
     AwaitingTables(Box<PendingClaim>),
 }
 
-pub(crate) struct PendingClaim {
+pub struct PendingClaim {
     pub(super) preview: OraclePackageTransferPreview,
 }
 
 impl PackageTransfer<'_> {
-    pub(crate) async fn run<F>(
+    pub async fn run<F>(
         &self,
         state: &AppState,
         request: &TransferRequest,
@@ -46,7 +46,7 @@ impl PackageTransfer<'_> {
                 if !prerequisites_succeeded {
                     return (outcome, false, None);
                 }
-                if crate::data::transfer::is_cancelled(&request.transfer_id).await {
+                if crate::transfer_types::is_cancelled(&request.transfer_id).await {
                     return (outcome, true, None);
                 }
                 match pending.approve(state, request).await {
@@ -70,7 +70,7 @@ impl PackageTransfer<'_> {
                         (outcome, cancelled, None)
                     }
                     Err(error) => {
-                        if crate::data::transfer::is_cancelled(&request.transfer_id).await {
+                        if crate::transfer_types::is_cancelled(&request.transfer_id).await {
                             return (outcome, true, None);
                         }
                         let message = error.message.clone();
@@ -135,7 +135,7 @@ impl PendingClaim {
                 columns: table.columns(),
             });
         }
-        if crate::data::transfer::is_cancelled(&request.transfer_id).await {
+        if crate::transfer_types::is_cancelled(&request.transfer_id).await {
             return Err(self.failure("Cancelled before package approval; no package statement was dispatched".into()));
         }
         let (plan, pins) = plan::prepare_completed_transfer(
@@ -187,7 +187,7 @@ async fn read_completed_table(
     endpoint: &RoutineEndpoint,
     table: &FrozenTableDdl,
 ) -> Result<Vec<CatalogReadProof>, String> {
-    use crate::data::transfer::oracle_table_contract::CatalogTableColumn;
+    use crate::transfer_types::oracle_table_contract::CatalogTableColumn;
     let mut proofs = Vec::new();
     let login = observed(catalog, "SELECT USER AS LOGIN_OWNER FROM DUAL".into(), &mut proofs).await?;
     if login.rows.len() != 1 {

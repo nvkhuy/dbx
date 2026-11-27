@@ -26,7 +26,7 @@ mod agent_pg_sequences;
 mod external_table_filter_tests;
 mod kingbase;
 mod postgres_view_comments;
-pub(crate) use postgres_view_comments::enrich_postgres_view_ddl_with_comments;
+pub use postgres_view_comments::enrich_postgres_view_ddl_with_comments;
 mod mongodb_columns;
 mod oracle_ddl_indexes;
 pub mod oracle_routines;
@@ -11373,7 +11373,7 @@ pub async fn get_table_export_ddl_core(
 }
 
 /// Source DDL for a table transfer that reuses it on the target.
-pub(crate) async fn get_table_transfer_ddl_core(
+pub async fn get_table_transfer_ddl_core(
     state: &AppState,
     connection_id: &str,
     database: &str,
@@ -11393,7 +11393,7 @@ pub(crate) async fn get_table_transfer_ddl_core(
     .await
 }
 
-pub(crate) async fn get_table_relation_export_ddl_core_for_session(
+pub async fn get_table_relation_export_ddl_core_for_session(
     state: &AppState,
     connection_id: &str,
     database: &str,
@@ -18376,7 +18376,7 @@ pub fn opengauss_table_ddl_sql(schema: &str, table: &str) -> String {
 /// `COMMENT ON` literal without escaping embedded single quotes. Normalize
 /// only those generated comment statements; all other DDL text remains
 /// untouched.
-pub(crate) fn normalize_opengauss_table_ddl_comments(ddl: &str) -> String {
+pub fn normalize_opengauss_table_ddl_comments(ddl: &str) -> String {
     let mut normalized = String::with_capacity(ddl.len());
     for line in ddl.split_inclusive('\n') {
         let (line_body, line_ending) = match line.strip_suffix('\n') {

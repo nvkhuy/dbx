@@ -577,7 +577,7 @@ pub async fn mongo_find_documents_extended_json_core(
     Ok(result)
 }
 
-pub(crate) fn is_unknown_agent_method_error(error: &str, method: &str) -> bool {
+pub fn is_unknown_agent_method_error(error: &str, method: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains(method) && (lower.contains("unknown method") || lower.contains("method not found"))
 }
@@ -585,7 +585,7 @@ pub(crate) fn is_unknown_agent_method_error(error: &str, method: &str) -> bool {
 /// True only when a legacy agent refused a bulk write because it has no `insertMany` at all, which
 /// is the one failure a document-by-document retry can still get through. It must stay precise:
 /// every other legacy-agent failure, a rejected document included, has to surface as-is.
-pub(crate) fn is_legacy_agent_insert_many_unsupported(error: &str) -> bool {
+pub fn is_legacy_agent_insert_many_unsupported(error: &str) -> bool {
     error.contains("does not support insertMany") || error.contains("does not support bulk insertMany")
 }
 

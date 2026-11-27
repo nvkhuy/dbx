@@ -1,0 +1,26 @@
+[package]
+name = "dbx-tauri-query"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88.0"
+publish = false
+
+[features]
+default = []
+duckdb-sidecar = ["dbx-core/duckdb-sidecar", "dbx-data/duckdb-sidecar"]
+
+[dependencies]
+dbx-core = { path = "../dbx-core", default-features = false }
+dbx-data = { path = "../dbx-data", default-features = false }
+dbx-tauri-common = { path = "../dbx-tauri-common" }
+csv = "1.4.0"
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = "2.10.3"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+dbx-core = { path = "../dbx-core", default-features = false, features = ["test-support"] }

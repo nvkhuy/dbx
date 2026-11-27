@@ -4,8 +4,6 @@ pub mod document_ops;
 pub mod hbase_ops;
 pub mod mongo_ops;
 pub mod mysql_data_charset_policy;
-#[cfg(test)]
-mod mysql_data_charset_tests;
 pub mod object_cache;
 pub mod pl_debug;
 pub mod plugin_plan;
@@ -995,7 +993,7 @@ pub fn statement_split_database_type(config: &ConnectionConfig) -> DatabaseType 
     }
 }
 
-pub(crate) async fn connection_sql_compatibility_mode(
+pub async fn connection_sql_compatibility_mode(
     state: &AppState,
     pool_key: &str,
     db_type: Option<DatabaseType>,
@@ -1802,7 +1800,7 @@ pub fn is_connection_error(err: &str) -> bool {
         || is_os_connection_error(&lower)
 }
 
-pub(crate) fn is_dbx_query_timeout_error(lower: &str) -> bool {
+pub fn is_dbx_query_timeout_error(lower: &str) -> bool {
     lower.starts_with("query timed out after ")
 }
 
@@ -1887,7 +1885,7 @@ fn options_for_sequential_statements(
     statement_options
 }
 
-pub(crate) fn should_discard_pool_after_query_timeout(db_type: Option<DatabaseType>) -> bool {
+pub fn should_discard_pool_after_query_timeout(db_type: Option<DatabaseType>) -> bool {
     let Some(db_type) = db_type else {
         return false;
     };
@@ -3243,7 +3241,7 @@ pub(crate) fn is_external_driver_method_unsupported(error: &str, method: &str) -
             || normalized.contains("method not found"))
 }
 
-pub(crate) fn external_driver_query_params(
+pub fn external_driver_query_params(
     config: &crate::models::connection::ConnectionConfig,
     sql: &str,
     database: &str,
@@ -8086,7 +8084,7 @@ where
     stream_rows_in_manual_transaction_with_cancel(state, txn_session_id, sql, batch_size, None, on_batch).await
 }
 
-pub(crate) async fn stream_rows_in_manual_transaction_with_cancel<F>(
+pub async fn stream_rows_in_manual_transaction_with_cancel<F>(
     state: &AppState,
     txn_session_id: &str,
     sql: &str,
@@ -14543,258 +14541,6 @@ for line in sys.stdin:
 
         rollback_manual_transaction(&state, &txn_id).await.unwrap();
         drop(mysql_state);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Builds a query-result export request for the fake Agent transaction above.
-    fn manual_transaction_export_request(
-        txn_id: &str,
-        file_path: &std::path::Path,
-        sql: &str,
-        page_size: usize,
-    ) -> crate::data::query_result_export::QueryResultExportRequest {
-        serde_json::from_value(serde_json::json!({
-            "exportId": "export-1",
-            "connectionId": "agent-conn",
-            "database": "ORCL",
-            "schema": "APP",
-            "sql": sql,
-            "queryBaseSql": sql,
-            "databaseType": "oracle",
-            "useAgentCursor": true,
-            "filePath": file_path.to_string_lossy(),
-            "format": "csv",
-            "pageSize": page_size,
-            "txnSessionId": txn_id,
-        }))
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn oracle_query_result_export_pages_through_the_manual_transaction_cursor() {
-        let (state, txn_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
-        let csv_path = dir.join("cursor-export.csv");
-        // Wildcard projection: no safe ROWNUM wrapper, so the export needs the
-        // Agent result session to reach the second page — inside the transaction.
-        let request = manual_transaction_export_request(&txn_id, &csv_path, "SELECT * FROM APP.EVENTS", 2);
-        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let progress_sink = progress.clone();
-        crate::data::query_result_export::export_query_result_core(&state, &request, None, move |update| {
-            progress_sink.lock().unwrap().push(update);
-        })
-        .await
-        .expect("manual-transaction export pages through the transaction cursor");
-
-        let csv = std::fs::read_to_string(&csv_path).unwrap();
-        for row in ["page-row-1", "page-row-2", "page-row-3"] {
-            assert!(csv.contains(row), "missing {row} in {csv}");
-        }
-        let terminal = progress.lock().unwrap().last().cloned().unwrap();
-        assert!(matches!(terminal.status, crate::database_export::ExportStatus::Done));
-        assert_eq!(terminal.rows_exported, 3);
-
-        rollback_manual_transaction(&state, &txn_id).await.unwrap();
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn oracle_rownum_bounded_export_runs_once_inside_the_manual_transaction() {
-        let (state, txn_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
-        let csv_path = dir.join("bounded-export.csv");
-        let sql = "SELECT FJFY, JCBW FROM T_YL_JCZD01 WHERE ROWNUM < 2000;";
-        let request = manual_transaction_export_request(&txn_id, &csv_path, sql, 2000);
-        crate::data::query_result_export::export_query_result_core(&state, &request, None, |_| {})
-            .await
-            .expect("ROWNUM-bounded export runs as one bounded transaction execution");
-
-        let csv = std::fs::read_to_string(&csv_path).unwrap();
-        // The fake transaction connection answers the statement itself (no
-        // cursor page fetch), proving the single-execution path was taken. The
-        // transaction executor strips the trailing semicolon, hence the prefix
-        // assertion rather than a byte-for-byte match.
-        assert!(csv.contains("FJFY") && csv.contains("ROWNUM < 2000"), "unexpected export content: {csv}");
-        assert!(!csv.contains("page-row"), "bounded export must not open a cursor: {csv}");
-
-        rollback_manual_transaction(&state, &txn_id).await.unwrap();
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    fn manual_sql_file_request(session_id: &str) -> crate::sql::SqlFileRequest {
-        crate::sql::SqlFileRequest {
-            txn_session_id: Some(session_id.to_string()),
-            execution_id: "manual-file-test".to_string(),
-            connection_id: "agent-conn".to_string(),
-            database: "ORCL".to_string(),
-            schema: Some("APP".to_string()),
-            file_path: String::new(),
-            continue_on_error: false,
-            selected_tables: None,
-            part_cooldown_ms: 0,
-            skip_relational_constraints: false,
-            failure_log_enabled: true,
-            resolve_includes: false,
-            encoding: Default::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn manual_sql_file_retains_session_until_commit() {
-        let (state, session_id, dir) = manual_transaction_test_state(DatabaseType::OceanbaseOracle).await;
-        let request = manual_sql_file_request(&session_id);
-        let mut events = Vec::new();
-        // Only the held transaction has a connected agent. A fallback through
-        // the ordinary pool cannot execute these statements successfully.
-        crate::data::sql_file_import::execute_sql_file_content(
-            &state,
-            &request,
-            "SELECT REQUIRE_APP_SCHEMA; UPDATE T SET V = 2;",
-            CancellationToken::new(),
-            std::time::Instant::now(),
-            |event| events.push(event),
-        )
-        .await
-        .unwrap();
-        let terminal = events.last().unwrap();
-        assert_eq!(terminal.status, crate::sql::SqlFileStatus::Done);
-        assert_eq!(terminal.success_count, 2);
-        assert!(state.transaction_sessions.read().await.contains_key(&session_id));
-        commit_manual_transaction(&state, &session_id).await.unwrap();
-        assert!(!state.transaction_sessions.read().await.contains_key(&session_id));
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn manual_sql_file_cancel_stops_next_statement_and_releases_session() {
-        let (state, session_id, dir) = manual_transaction_test_state(DatabaseType::OceanbaseOracle).await;
-        let request = manual_sql_file_request(&session_id);
-        let token = CancellationToken::new();
-        let mut events = Vec::new();
-        crate::data::sql_file_import::execute_sql_file_content(
-            &state,
-            &request,
-            "UPDATE T SET V = 1; UPDATE T SET V = 2;",
-            token.clone(),
-            std::time::Instant::now(),
-            |event| {
-                if event.success_count == 1 {
-                    token.cancel();
-                }
-                events.push(event);
-            },
-        )
-        .await
-        .unwrap();
-        let terminal = events.last().unwrap();
-        assert_eq!(terminal.status, crate::sql::SqlFileStatus::Cancelled);
-        assert_eq!(terminal.success_count, 1);
-        assert!(!state.transaction_sessions.read().await.contains_key(&session_id));
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn manual_sql_file_read_failure_rolls_back_held_session() {
-        let (state, session_id, dir) = manual_transaction_test_state(DatabaseType::OceanbaseOracle).await;
-        let request = manual_sql_file_request(&session_id);
-        let result = crate::data::sql_file_import::execute_sql_file_path(
-            &state,
-            &request,
-            &dir.join("missing.sql"),
-            CancellationToken::new(),
-            std::time::Instant::now(),
-            |_| {},
-        )
-        .await;
-        assert!(result.is_err());
-        assert!(!state.transaction_sessions.read().await.contains_key(&session_id));
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn manual_sql_file_statement_failure_rolls_back_without_retry_or_later_execution() {
-        let (state, session_id, dir) = manual_transaction_test_state(DatabaseType::OceanbaseOracle).await;
-        let request = manual_sql_file_request(&session_id);
-        let mut events = Vec::new();
-        let error = crate::data::sql_file_import::execute_sql_file_content(
-            &state,
-            &request,
-            "UPDATE T SET V = 1; UPDATE RAISE_FILE_ERROR SET V = 2; UPDATE T SET V = 3;",
-            CancellationToken::new(),
-            std::time::Instant::now(),
-            |event| events.push(event),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("file statement rejected"));
-        let terminal = events.last().unwrap();
-        assert_eq!(terminal.status, crate::sql::SqlFileStatus::Error);
-        assert_eq!(terminal.success_count, 1);
-        assert_eq!(terminal.failure_count, 1);
-        assert_eq!(terminal.statement_index, 2);
-        assert!(!state.transaction_sessions.read().await.contains_key(&session_id));
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn manual_sql_file_rejects_different_target_without_using_or_closing_its_session() {
-        let (state, session_id, dir) = manual_transaction_test_state(DatabaseType::OceanbaseOracle).await;
-        for mismatch_connection in [false, true] {
-            let mut request = manual_sql_file_request(&session_id);
-            if mismatch_connection {
-                request.connection_id = "other".to_string();
-            } else {
-                request.database = "other".to_string();
-            }
-            let mut events = Vec::new();
-            let error = crate::data::sql_file_import::execute_sql_file_content(
-                &state,
-                &request,
-                "UPDATE T SET V = 1;",
-                CancellationToken::new(),
-                std::time::Instant::now(),
-                |event| events.push(event),
-            )
-            .await
-            .unwrap_err();
-            assert!(error.contains("target does not match"));
-            assert!(events.is_empty());
-            assert!(state.transaction_sessions.read().await.contains_key(&session_id));
-        }
-        let mut request = manual_sql_file_request(&session_id);
-        request.schema = Some("OTHER".to_string());
-        let mut events = Vec::new();
-        let error = crate::data::sql_file_import::execute_sql_file_content(
-            &state,
-            &request,
-            "UPDATE T SET V = 1;",
-            CancellationToken::new(),
-            std::time::Instant::now(),
-            |event| events.push(event),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("target does not match"));
-        assert!(events.is_empty());
-        assert!(state.transaction_sessions.read().await.contains_key(&session_id));
-
-        rollback_manual_transaction(&state, &session_id).await.unwrap();
-        let error = crate::data::sql_file_import::execute_sql_file_content(
-            &state,
-            &manual_sql_file_request(&session_id),
-            "UPDATE T SET V = 1;",
-            CancellationToken::new(),
-            std::time::Instant::now(),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("session not found"));
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

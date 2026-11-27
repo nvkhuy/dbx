@@ -620,7 +620,7 @@ pub(super) async fn prepare_completed_transfer<'a>(
     let (_, source_origin) = routine_source_origin(&source_config)?;
     let (_, target_origin) = routine_source_origin(&target_config)?;
     let built = build_plan(Some(&source), &target, &input, source_origin, target_origin, |_| Ok(None)).await;
-    if crate::data::transfer::is_cancelled(transfer_id).await {
+    if crate::transfer_types::is_cancelled(transfer_id).await {
         return Err("Cancelled before package approval; no package statement was dispatched".into());
     }
     finish_completed_transfer(

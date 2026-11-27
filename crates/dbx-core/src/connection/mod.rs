@@ -1111,7 +1111,7 @@ impl Drop for PoolActivityTouch {
 }
 
 impl ClientSessionPoolCleanupGuard {
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -1982,7 +1982,7 @@ impl AppState {
     }
 
     /// A locator belongs to its original workload session; never recreate it during lookup.
-    pub(crate) async fn existing_workload_pool_for_session(
+    pub async fn existing_workload_pool_for_session(
         &self,
         connection_id: &str,
         database: Option<&str>,
@@ -2055,8 +2055,8 @@ impl AppState {
     /// Test-only: the pool key a workload session uses. Tests that inject a
     /// pool instead of opening a real connection need the exact session key the
     /// executor will look up.
-    #[cfg(test)]
-    pub(crate) async fn session_pool_key_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn session_pool_key_for_test(
         &self,
         connection_id: &str,
         database: Option<&str>,
@@ -3257,7 +3257,7 @@ impl AppState {
         .await
     }
 
-    pub(crate) async fn get_or_create_metadata_pool_for_session(
+    pub async fn get_or_create_metadata_pool_for_session(
         &self,
         connection_id: &str,
         database: Option<&str>,
@@ -6185,7 +6185,7 @@ impl AppState {
         Ok(true)
     }
 
-    pub(crate) async fn close_metadata_session_pool(
+    pub async fn close_metadata_session_pool(
         &self,
         connection_id: &str,
         database: Option<&str>,
@@ -6221,7 +6221,7 @@ impl AppState {
         .await
     }
 
-    pub(crate) async fn workload_session_pool_cleanup_guard(
+    pub async fn workload_session_pool_cleanup_guard(
         &self,
         connection_id: &str,
         database: Option<&str>,
@@ -6375,11 +6375,11 @@ impl AppState {
 
     /// Whether `pool_key` keeps a transaction the user opened explicitly open
     /// on purpose (MySQL auto-commit tabs with `preserve_explicit_transaction`).
-    pub(crate) async fn has_preserved_explicit_transaction(&self, pool_key: &str) -> bool {
+    pub async fn has_preserved_explicit_transaction(&self, pool_key: &str) -> bool {
         self.mysql_preserved_transactions.read().await.contains(pool_key)
     }
 
-    pub(crate) async fn mysql_client_session_physical_id(
+    pub async fn mysql_client_session_physical_id(
         &self,
         pool_key: &str,
         pool: &db::mysql::MySqlPool,
@@ -8576,7 +8576,7 @@ pub(crate) fn pool_key_belongs_to_connection(pool_key: &str, connection_id: &str
     pool_key.strip_prefix(connection_id).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
-pub(crate) fn config_for_pool_key<'a>(
+pub fn config_for_pool_key<'a>(
     pool_key: &str,
     configs: &'a HashMap<String, ConnectionConfig>,
 ) -> Option<&'a ConnectionConfig> {
@@ -14828,58 +14828,6 @@ for line in sys.stdin:
         assert!(!runtime.is_failed());
         state.shutdown(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn export_core_entries_report_the_first_pool_close_failure() {
-        for table_export in [true, false] {
-            let (state, dir) = test_app_state().await;
-            let (runtime, export_client, manual_client) = replace_runtime_on_error_clients(&dir, "close_session").await;
-            let mut config = mysql_config(Some("analytics"));
-            config.id = "conn".to_string();
-            config.db_type = DatabaseType::Dameng;
-            state.configs.write().await.insert(config.id.clone(), config);
-            let session = if table_export { "table-export:close-test" } else { "query-export:close-test" };
-            let export_key = super::session_scoped_pool_key("conn:analytics".to_string(), Some(session));
-            let manual_key = "conn:analytics:session:manual-txn-test";
-            {
-                let mut pools = state.connections.write().await;
-                pools.insert(export_key.clone(), PoolKind::Agent(export_client));
-                pools.insert(manual_key.to_string(), PoolKind::Agent(manual_client));
-            }
-            let file_path = dir.join("missing-parent").join("export.csv").to_string_lossy().into_owned();
-            let completion = if table_export {
-                let request = serde_json::from_value(serde_json::json!({
-                    "exportId": "close-test", "connectionId": "conn", "database": "analytics",
-                    "tableName": "T", "filePath": file_path, "format": "csv", "columns": ["ID"],
-                    "columnTypes": [null], "primaryKeys": [], "skipCount": true,
-                }))
-                .unwrap();
-                crate::table_export::export_table_data_core_with_completion(&state, &request, |_| {}).await
-            } else {
-                let request = serde_json::from_value(serde_json::json!({
-                    "exportId": "close-test", "connectionId": "conn", "database": "analytics",
-                    "sql": "SELECT 1", "queryBaseSql": "SELECT 1", "databaseType": "dameng",
-                    "filePath": file_path, "format": "unsupported", "pageSize": 100,
-                    "clientSessionId": session,
-                }))
-                .unwrap();
-                crate::query_result_export::export_query_result_core_with_completion(&state, &request, None, |_| {})
-                    .await
-            };
-            assert!(completion.result.is_err());
-            let error = completion.cleanup.expect_err(if table_export {
-                "table cleanup must fail"
-            } else {
-                "query cleanup must fail"
-            });
-            assert!(error.contains("resource limit"), "table={table_export}: {error}");
-            assert!(!state.connections.read().await.contains_key(&export_key));
-            assert!(state.connections.read().await.contains_key(manual_key));
-            assert!(!runtime.is_failed());
-            state.shutdown(Duration::from_secs(1)).await;
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]

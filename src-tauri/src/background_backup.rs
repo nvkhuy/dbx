@@ -1,8 +1,5 @@
-use dbx_core::{
-    connection::AppState,
-    scheduled_backup::{BackupCommand, BackupService},
-    storage::Storage,
-};
+use dbx_core::{connection::AppState, storage::Storage};
+use dbx_data::scheduled_backup::{BackupCommand, BackupService};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -387,7 +384,7 @@ pub fn run_if_requested() -> bool {
             return Ok(());
         }
         worker_logging(&dir)?;
-        let runtime = dbx_core::scheduled_backup::worker_runtime().map_err(|e| e.to_string())?;
+        let runtime = dbx_data::scheduled_backup::worker_runtime().map_err(|e| e.to_string())?;
         let result = runtime.block_on(async {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             dbx_core::sql_dialect::dialect_loader::register_core_dialects();

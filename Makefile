@@ -4,7 +4,7 @@ PNPM ?= $(shell command -v pnpm 2>/dev/null || echo corepack pnpm)
 TAURI_DEV_PORT ?= 1420
 NODE_HEAP_OPTS := NODE_OPTIONS=--max-old-space-size=8192
 
-.PHONY: help install dev dev-ui build package app install-app check check-rust check-ui audit clean check-tauri-dev-port db db-list db-verify db-down db-reset db-check
+.PHONY: help install dev dev-ui build package package-fast app install-app install-app-fast check check-rust check-ui audit clean check-tauri-dev-port db db-list db-verify db-down db-reset db-check
 
 export DB
 export DB_VERSION
@@ -25,8 +25,10 @@ help:
 	@printf '  %-24s %s\n' 'make dev-ui' 'Start Vite frontend dev server only'
 	@printf '  %-24s %s\n' 'make build' 'Build production frontend bundle (dist/)'
 	@printf '  %-24s %s\n' 'make package' 'Build release desktop app (.app / .dmg)'
+	@printf '  %-24s %s\n' 'make package-fast' 'Build fast local desktop app (release-local profile)'
 	@printf '  %-24s %s\n' 'make app' 'Alias for make package'
 	@printf '  %-24s %s\n' 'make install-app' 'Build release .app and install to /Applications/DBX.app'
+	@printf '  %-24s %s\n' 'make install-app-fast' 'Build fast local .app (release-local) and install to /Applications/DBX.app'
 	@printf '%s\n' ''
 	@printf '%s\n' 'Checks & Security:'
 	@printf '  %-24s %s\n' 'make check' 'Run Rust check + frontend production build'
@@ -71,6 +73,10 @@ package: node_modules/.modules.yaml
 	node scripts/sync-connection-types.mjs
 	./node_modules/.bin/tauri build
 
+package-fast: node_modules/.modules.yaml
+	node scripts/sync-connection-types.mjs
+	./node_modules/.bin/tauri build -- --profile release-local
+
 app: package
 
 install-app: node_modules/.modules.yaml
@@ -86,6 +92,21 @@ install-app: node_modules/.modules.yaml
 	rm -rf target/release/bundle
 	touch /Applications/DBX.app
 	@echo "Installed /Applications/DBX.app (bundle staging cleaned)."
+	@echo "If DBX is currently open, quit (Cmd+Q) and reopen it to use the new build."
+
+install-app-fast: node_modules/.modules.yaml
+	rm -rf target/release-local/bundle
+	node scripts/sync-connection-types.mjs
+	caffeinate -i ./node_modules/.bin/tauri build --bundles app -- --profile release-local
+	@if [ ! -d "target/release-local/bundle/macos/DBX.app" ]; then \
+		echo "Error: target/release-local/bundle/macos/DBX.app not found."; \
+		exit 1; \
+	fi
+	rm -rf /Applications/DBX.app
+	cp -R target/release-local/bundle/macos/DBX.app /Applications/DBX.app
+	rm -rf target/release-local/bundle
+	touch /Applications/DBX.app
+	@echo "Installed /Applications/DBX.app from release-local (bundle staging cleaned)."
 	@echo "If DBX is currently open, quit (Cmd+Q) and reopen it to use the new build."
 
 check-rust:

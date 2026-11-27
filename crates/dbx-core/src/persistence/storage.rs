@@ -1,3 +1,9 @@
+pub const DEFAULT_SQL_FILE_UPLOAD_MAX_MB: u32 = 200;
+pub const MAX_SQL_FILE_UPLOAD_MAX_MB: u32 = 4096;
+pub fn clamp_sql_file_upload_max_mb(value: u32) -> u32 {
+    value.clamp(1, MAX_SQL_FILE_UPLOAD_MAX_MB)
+}
+
 pub use dbx_drivers::runtime_config::{
     normalize_duckdb_worker_max_processes, DUCKDB_WORKER_MAX_PROCESSES_DEFAULT, DUCKDB_WORKER_MAX_PROCESSES_MAX,
     DUCKDB_WORKER_MAX_PROCESSES_MIN,
@@ -4719,7 +4725,7 @@ impl Storage {
     }
 
     pub async fn save_sql_file_upload_max_mb(&self, max_mb: u32) -> Result<(), String> {
-        let max_mb = crate::sql_file_import::clamp_sql_file_upload_max_mb(max_mb);
+        let max_mb = clamp_sql_file_upload_max_mb(max_mb);
         self.with_conn(move |conn| {
             let current: Option<String> = conn
                 .query_row("SELECT settings_json FROM app_settings WHERE id = 1", [], |row| row.get(0))
@@ -4747,8 +4753,8 @@ impl Storage {
         Ok(settings
             .get(SQL_FILE_UPLOAD_MAX_MB_KEY)
             .and_then(serde_json::Value::as_u64)
-            .map(|value| crate::sql_file_import::clamp_sql_file_upload_max_mb(value.min(u32::MAX as u64) as u32))
-            .unwrap_or(crate::sql_file_import::DEFAULT_SQL_FILE_UPLOAD_MAX_MB))
+            .map(|value| clamp_sql_file_upload_max_mb(value.min(u32::MAX as u64) as u32))
+            .unwrap_or(DEFAULT_SQL_FILE_UPLOAD_MAX_MB))
     }
 }
 

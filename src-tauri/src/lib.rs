@@ -1959,12 +1959,54 @@ mod tests {
         assert!(!linux_drm_driver_is_software_only(Some("i915")));
         assert!(!linux_drm_driver_is_software_only(Some("nouveau")));
     }
+
+    #[test]
+    fn external_command_routers_have_no_overlapping_commands() {
+        let mut seen = std::collections::HashSet::new();
+        let registries: &[(&str, &[&str])] = &[
+            ("dbx-tauri-schema", dbx_tauri_schema::COMMANDS),
+            ("dbx-tauri-query", dbx_tauri_query::COMMANDS),
+            ("dbx-tauri-redis", dbx_tauri_redis::COMMANDS),
+            ("dbx-tauri-document", dbx_tauri_document::COMMANDS),
+            ("dbx-tauri-admin", dbx_tauri_admin::COMMANDS),
+            ("dbx-tauri-data", dbx_tauri_data::COMMANDS),
+            ("dbx-tauri-workspace", dbx_tauri_workspace::COMMANDS),
+        ];
+        let mut total = 0usize;
+        for (crate_name, commands) in registries {
+            for &command in *commands {
+                assert!(
+                    seen.insert(command),
+                    "command '{command}' is registered in multiple external routers (collision in {crate_name})"
+                );
+                total += 1;
+            }
+        }
+        assert!(total >= 500, "expected >=500 externally routed commands, got {total}");
+    }
 }
 
 fn route_external_commands(
     main_handler: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
-    dbx_tauri_schema::route(main_handler)
+    let routers: [(fn(&str) -> bool, Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync>); 7] = [
+        (dbx_tauri_schema::handles, dbx_tauri_schema::invoke_handler()),
+        (dbx_tauri_query::handles, dbx_tauri_query::invoke_handler()),
+        (dbx_tauri_redis::handles, dbx_tauri_redis::invoke_handler()),
+        (dbx_tauri_document::handles, dbx_tauri_document::invoke_handler()),
+        (dbx_tauri_admin::handles, dbx_tauri_admin::invoke_handler()),
+        (dbx_tauri_data::handles, dbx_tauri_data::invoke_handler()),
+        (dbx_tauri_workspace::handles, dbx_tauri_workspace::invoke_handler()),
+    ];
+    move |invoke| {
+        let cmd = invoke.message.command();
+        for (handles, handler) in &routers {
+            if handles(cmd) {
+                return handler(invoke);
+            }
+        }
+        main_handler(invoke)
+    }
 }
 
 pub fn run(context: tauri::Context) {
@@ -1983,7 +2025,7 @@ pub fn run(context: tauri::Context) {
     // exhaust tokio's default 2 MiB worker stack, which aborts the process with
     // STATUS_STACK_OVERFLOW. Share the roomier stack the backup worker and Web
     // server runtimes use as well.
-    let runtime = dbx_core::scheduled_backup::worker_runtime().expect("Failed to build tokio runtime");
+    let runtime = dbx_data::scheduled_backup::worker_runtime().expect("Failed to build tokio runtime");
     let runtime_handle = runtime.handle().clone();
     let _runtime = Box::leak(Box::new(runtime));
     tauri::async_runtime::set(runtime_handle);
@@ -2196,7 +2238,7 @@ pub fn run(context: tauri::Context) {
             // Failure logs from previous runs are kept only within their retention
             // limits; prune once at startup so a killed process cannot leave the
             // directory growing forever.
-            commands::sql_file::prune_desktop_sql_file_failure_logs(&data_dir);
+            dbx_tauri_data::sql_file::prune_desktop_sql_file_failure_logs(&data_dir);
 
             let t = Instant::now();
             append_startup_probe(format!("opening storage file=dbx.db data_dir_mode={data_dir_mode}"));
@@ -2348,7 +2390,7 @@ pub fn run(context: tauri::Context) {
                 Err(error) => log::error!("[database-backup] worker startup failed: {error}"),
             }
             app.manage(commands::redis_pubsub_server::start_pubsub_server(state.clone()));
-            app.manage(commands::saved_sql::SavedSqlStorageState { data_dir: data_dir.clone() });
+            app.manage(dbx_tauri_workspace::saved_sql::SavedSqlStorageState { data_dir: data_dir.clone() });
             app.manage(commands::external_sql::ExternalSqlOpenState::default());
             app.manage(commands::external_db::ExternalDbOpenState::default());
             app.manage(commands::ssh_prompt::SshPromptState::new());
@@ -2549,580 +2591,24 @@ pub fn run(context: tauri::Context) {
             commands::connection::save_table_vgroups,
             commands::connection::load_table_vgroups,
             commands::connection::delete_table_vgroups_for_connection,
-            commands::schema_diff::prepare_schema_diff,
-            commands::schema_diff::generate_schema_sync_sql,
-            commands::schema_diff::generate_schema_sync_plan,
-            commands::dialect_cmd::list_dialect_data_types,
-            commands::schema_cache::save_schema_cache,
-            commands::schema_cache::load_schema_cache,
-            commands::schema_cache::delete_schema_cache_prefix,
-            commands::tab_runtime_cache::save_tab_runtime_cache,
-            commands::tab_runtime_cache::load_tab_runtime_cache,
-            commands::tab_runtime_cache::list_tab_runtime_cache_metadata,
-            commands::tab_runtime_cache::prune_tab_runtime_cache,
-            commands::tab_runtime_cache::delete_tab_runtime_cache_owner,
-            commands::tab_runtime_cache::delete_tab_runtime_cache,
-            commands::query::execute_query,
-            commands::pl_debug::pl_debug_bootstrap,
-            commands::pl_debug::pl_debug_inspect,
-            commands::pl_debug::pl_debug_compile,
-            commands::pl_debug::pl_debug_compile_status,
-            commands::pl_debug::pl_debug_list,
-            commands::pl_debug::pl_debug_start,
-            commands::pl_debug::pl_debug_status,
-            commands::pl_debug::pl_debug_heartbeat,
-            commands::pl_debug::pl_debug_operation,
-            commands::pl_debug::pl_debug_operate,
-            commands::pl_debug::pl_debug_read,
-            commands::query::execute_conditional_update,
-            commands::query::execute_multi,
-            commands::query::cancel_query,
-            commands::query::cancel_conditional_update,
-            commands::query::close_query_session,
-            commands::query::read_large_value_chunk,
-            commands::query::release_large_value,
-            commands::query::download_large_value,
-            commands::query::export_snapshot_result,
-            commands::query::close_client_connection_session,
-            commands::query::execute_batch,
-            commands::query::execute_script,
-            commands::query::execute_in_transaction,
-            commands::query::execute_script_with_2pc,
-            commands::query::begin_manual_transaction,
-            commands::query::execute_in_manual_transaction,
-            commands::query::commit_manual_transaction,
-            commands::query::rollback_manual_transaction,
-            commands::query::analyze_sql_references,
-            commands::query::find_statement_at_cursor,
-            commands::query::prepare_query_pagination_execution_plan,
-            commands::query::build_sorted_query_sql,
-            commands::query::build_explain_sql,
-            commands::query::get_explain_info,
-            commands::query::build_create_user_sql,
-            commands::query::build_dropped_file_preview_sql,
-            commands::query::build_table_select_sql,
-            commands::query::build_database_search_sql,
-            commands::query::build_database_search_columns_sql,
-            commands::query::build_database_search_probe_sql,
-            commands::query::build_database_structure_search_sql,
-            commands::query::supports_database_structure_search,
-            commands::query::build_search_result_where,
-            commands::query::build_rename_object_sql,
-            commands::query::build_rename_database_sql,
-            commands::query::build_rename_database_preflight_sql,
-            commands::query::build_create_database_sql,
-            #[cfg(feature = "duckdb-sidecar")]
-            commands::query::build_duckdb_attach_database_sql,
-            commands::query::build_sqlite_attach_database_sql,
-            commands::query::build_drop_object_sql,
-            commands::query::build_drop_table_sql,
-            commands::query::build_drop_table_child_object_sql,
-            commands::query::build_empty_table_sql,
-            commands::query::build_truncate_table_sql,
-            commands::query::build_vacuum_table_sql,
-            commands::query::build_mysql_auto_increment_sql,
-            commands::query::build_drop_database_sql,
-            commands::query::build_create_schema_sql,
-            commands::query::build_update_database_properties_sql,
-            commands::query::build_drop_schema_sql,
-            commands::query::build_duplicate_table_structure_sql,
-            commands::query::build_copy_table_data_sql,
-            commands::query::build_executable_object_source_statements,
-            commands::query::validate_oracle_executable_object_source,
-            commands::query::prepare_oracle_trigger_sql,
-            commands::query::fingerprint_oracle_routine_object_source,
-            commands::query::build_executable_object_source_sql,
-            commands::query::build_editable_object_source,
-            commands::query::build_oracle_object_export_sql,
-            commands::query::build_routine_rename_object_source_statements,
-            commands::query::rewrite_oracle_routine_references,
-            commands::query::rewrite_oracle_table_references,
-            commands::query::parse_oracle_object_name,
-            commands::query::build_oracle_view_rename_source,
-            commands::query::review_oracle_view_rename_source,
-            commands::query::build_view_ddl_sql,
-            commands::query::build_table_structure_change_sql,
-            commands::query::build_table_owner_change_sql,
-            commands::query::preview_sqlite_table_structure_change,
-            commands::query::apply_sqlite_table_structure_change,
-            commands::query::build_create_table_sql,
-            commands::query::build_create_partitioned_table_sql,
-            commands::query::build_table_partition_operation_sql,
-            commands::query::build_single_column_alter_sql,
-            commands::query::analyze_editable_query_editability,
-            commands::query::prepare_data_grid_save,
-            commands::query::extract_data_grid_selection,
-            commands::query::build_data_grid_copy_update_statements,
-            commands::query::build_data_grid_copy_insert_statement,
-            commands::query::build_dml_change_preview_sql,
-            commands::query::build_data_grid_context_filter_condition,
-            commands::query::build_data_grid_column_value_filter_condition,
-            commands::query::build_data_grid_column_values_filter_condition,
-            commands::query::build_data_grid_column_distinct_values_sql,
-            commands::query::build_data_grid_count_sql,
-            commands::query::build_data_grid_conditional_update_sql,
-            commands::query::build_hive_table_properties_sql,
-            commands::query::build_export_insert_statements,
-            commands::query::build_export_sql_insert,
-            commands::query::build_database_sql_export,
-            commands::data_compare::prepare_data_compare,
-            commands::data_compare::prepare_data_compare_from_tables,
-            commands::data_compare::prepare_data_compare_missing_target,
-            commands::data_compare::build_data_compare_sync_plan,
-            commands::sql_file::preview_sql_file,
-            commands::sql_file::inspect_sql_file_tables,
-            commands::sql_file::execute_sql_file,
-            commands::sql_file::execute_sql_files,
-            commands::sql_file::cancel_sql_file_execution,
-            commands::sql_file::sql_file_failure_log_info,
-            commands::sql_file::export_sql_file_failure_log,
-            commands::sql_file::read_sql_file_failure_log_text,
             commands::external_sql::pending_open_sql_files,
             commands::external_sql::read_external_sql_file,
             commands::external_sql::inspect_external_sql_file,
             commands::external_sql::write_external_sql_file,
             commands::external_sql::save_external_sql_file,
-            commands::list_sql_files::list_sql_files_in_folder,
-            commands::list_sql_files::search_sql_file_contents,
-            commands::list_sql_files::create_sql_file_in_folder,
-            commands::list_sql_files::rename_sql_file_in_folder,
-            commands::list_sql_files::move_sql_file_in_folder,
-            commands::list_sql_files::watch_sql_file_folder,
-            commands::list_sql_files::delete_sql_file_in_folder,
-            commands::list_sql_files::create_sql_folder_in_folder,
-            commands::list_sql_files::rename_sql_folder_in_folder,
-            commands::list_sql_files::delete_sql_folder_in_folder,
             commands::global_search::global_search,
             commands::global_search::cancel_global_search,
             commands::external_db::pending_open_db_files,
             commands::keychain::read_keychain_password,
             commands::keychain::read_keychain_passwords,
             commands::deep_link::pending_open_connection_links,
-            commands::table_import::preview_table_import_file,
-            commands::table_import::import_table_file,
-            commands::table_import::cancel_table_import,
             commands::tab_drag_preview::start_tab_drag_preview,
             commands::tab_drag_preview::stop_tab_drag_preview,
-            commands::mongodb_import_export::preview_mongodb_import_file,
-            commands::mongodb_import_export::import_mongodb_file,
-            commands::mongodb_import_export::cancel_mongodb_import,
-            commands::mongodb_import_export::export_mongodb_query,
-            commands::mongodb_import_export::cancel_mongodb_export,
-            commands::mongodb_dump::inspect_mongodb_database_dump,
-            commands::mongodb_dump::prepare_mongodb_restore_source,
-            commands::mongodb_dump::release_mongodb_restore_source,
-            commands::mongodb_dump::dump_mongodb_database,
-            commands::mongodb_dump::restore_mongodb_database,
-            commands::mongodb_dump::cancel_mongodb_database_dump,
-            commands::redis_cmd::redis_list_databases,
-            commands::redis_cmd::redis_scan_keys,
-            commands::redis_cmd::redis_scan_keys_batch,
-            commands::redis_cmd::redis_key_metadata_batch,
-            commands::redis_cmd::redis_scan_values,
-            commands::redis_cmd::redis_get_value,
-            commands::redis_cmd::redis_get_raw_value,
-            commands::redis_cmd::redis_get_ttl,
-            commands::redis_cmd::redis_get_stream_entries,
-            commands::redis_cmd::redis_get_stream_groups,
-            commands::redis_cmd::redis_get_stream_consumers,
-            commands::redis_cmd::redis_get_stream_pending,
-            commands::redis_cmd::redis_set_string,
-            commands::redis_cmd::redis_delete_key,
-            commands::redis_cmd::redis_rename_key,
-            commands::redis_cmd::redis_hash_set,
-            commands::redis_cmd::redis_hash_del,
-            commands::redis_cmd::redis_hash_field_update,
-            commands::redis_cmd::redis_hash_field_set_ttl,
-            commands::redis_cmd::redis_hash_field_set_expire_at,
-            commands::redis_cmd::redis_list_push,
-            commands::redis_cmd::redis_list_set,
-            commands::redis_cmd::redis_list_remove,
-            commands::redis_cmd::redis_set_add,
-            commands::redis_cmd::redis_set_remove,
-            commands::redis_cmd::redis_zadd,
-            commands::redis_cmd::redis_zrem,
-            commands::redis_cmd::redis_zset_update,
-            commands::redis_cmd::redis_stream_add,
-            commands::redis_cmd::redis_json_set,
-            commands::redis_cmd::redis_check_json_module,
-            commands::redis_cmd::redis_set_ttl,
-            commands::redis_cmd::redis_set_expire_at,
-            commands::redis_cmd::redis_set_keys_ttl,
-            commands::redis_cmd::redis_set_keys_expire_at,
-            commands::redis_cmd::redis_delete_keys,
-            commands::redis_cmd::redis_delete_keys_by_pattern,
-            commands::redis_cmd::redis_flush_db,
-            commands::redis_cmd::redis_execute_command,
-            commands::redis_cmd::redis_load_more,
-            commands::redis_cmd::redis_pubsub_publish,
             commands::redis_pubsub_server::redis_pubsub_server_port,
-            commands::redis_cmd::redis_slowlog_get,
-            commands::redis_cmd::redis_cluster_master_nodes,
-            commands::nacos_cmd::nacos_test_connection,
-            commands::nacos_cmd::nacos_list_namespaces,
-            commands::nacos_cmd::nacos_sidebar_snapshot,
-            commands::nacos_cmd::nacos_create_namespace,
-            commands::nacos_cmd::nacos_update_namespace,
-            commands::nacos_cmd::nacos_delete_namespace,
-            commands::nacos_cmd::nacos_list_configs,
-            commands::nacos_cmd::nacos_get_config,
-            commands::nacos_cmd::nacos_publish_config,
-            commands::nacos_cmd::nacos_delete_config,
-            commands::nacos_cmd::nacos_list_config_history,
-            commands::nacos_cmd::nacos_get_config_history,
-            commands::nacos_cmd::nacos_rollback_config,
-            commands::nacos_cmd::nacos_get_rnacos_console_captcha,
-            commands::nacos_cmd::nacos_login_rnacos_console,
-            commands::nacos_cmd::nacos_list_users,
-            commands::nacos_cmd::nacos_create_user,
-            commands::nacos_cmd::nacos_update_user,
-            commands::nacos_cmd::nacos_delete_user,
-            commands::nacos_cmd::nacos_list_role_bindings,
-            commands::nacos_cmd::nacos_assign_role,
-            commands::nacos_cmd::nacos_remove_role,
-            commands::nacos_cmd::nacos_access_snapshot,
-            commands::nacos_cmd::nacos_start_access_operation,
-            commands::nacos_cmd::nacos_get_access_operation,
-            commands::nacos_cmd::nacos_retry_access_operation,
-            commands::nacos_cmd::nacos_undo_access_operation,
-            commands::nacos_cmd::nacos_list_services,
-            commands::nacos_cmd::nacos_get_service,
-            commands::nacos_cmd::nacos_create_service,
-            commands::nacos_cmd::nacos_update_service,
-            commands::nacos_cmd::nacos_delete_service,
-            commands::nacos_cmd::nacos_list_instances,
-            commands::nacos_cmd::nacos_update_instance,
-            commands::nacos_cmd::nacos_register_instance,
-            commands::nacos_cmd::nacos_deregister_instance,
-            commands::nacos_cmd::nacos_get_dashboard,
-            commands::nacos_cmd::nacos_raw_request,
-            commands::nacos_cmd::nacos_search_config_content,
-            commands::nacos_cmd::nacos_cancel_operation,
-            commands::nacos_cmd::nacos_export_configs,
-            commands::nacos_cmd::nacos_preview_config_import,
-            commands::nacos_cmd::nacos_apply_config_import,
-            commands::nacos_cmd::nacos_preview_config_transfer,
-            commands::nacos_cmd::nacos_apply_config_transfer,
-            commands::saved_sql::load_saved_sql_library,
-            commands::saved_sql::load_saved_sql_files_for_sync,
-            commands::saved_sql::load_saved_sql_file,
-            commands::saved_sql::save_saved_sql_folder,
-            commands::saved_sql::delete_saved_sql_folder,
-            commands::saved_sql::save_saved_sql_file,
-            commands::saved_sql::save_default_query_content,
-            commands::saved_sql::delete_saved_sql_file,
-            commands::saved_sql::saved_sql_storage_dir,
-            commands::saved_sql::open_saved_sql_storage_dir,
-            commands::saved_sql::sync_saved_sql_directory,
             commands::shortcut_recording::set_shortcut_recording,
-            commands::fs_open::reveal_path_in_file_manager,
-            commands::fs_open::open_path_with_default_app,
-            commands::fs_open::is_sqlite_database_file,
-            commands::fs_open::delete_database_backup_files,
             background_backup::database_backup_command,
             background_backup::database_backup_background,
-            commands::sqlite_backup::backup_sqlite_database,
-            commands::sqlite_backup::restore_sqlite_database,
-            commands::mongo_cmd::mongo_list_databases,
-            commands::mongo_cmd::mongo_list_collections,
-            commands::vector_cmd::vector_collection_detail,
-            commands::mongo_cmd::mongo_create_database,
-            commands::mongo_cmd::mongo_drop_database,
-            commands::mongo_cmd::mongo_drop_collection,
-            commands::vector_cmd::vector_drop_database,
-            commands::vector_cmd::vector_drop_collection,
-            commands::vector_cmd::vector_rename_collection,
-            commands::mongo_cmd::mongo_rename_collection,
-            commands::mongo_cmd::mongo_clone_collection,
-            commands::docs::docs_collect_snapshot,
-            commands::docs::docs_collect_snapshot_for_export,
-            commands::docs::docs_load_annotations,
-            commands::docs::docs_apply_annotations,
-            commands::docs::docs_save_annotations,
-            commands::docs::docs_export_html,
-            commands::document_cmd::document_list_databases,
-            commands::document_cmd::document_list_collections,
-            commands::document_cmd::document_find_documents,
-            commands::document_cmd::document_count_documents,
-            commands::document_cmd::dynamodb_describe_table,
-            commands::document_cmd::elasticsearch_count_documents,
-            commands::document_cmd::elasticsearch_get_index_metadata,
-            commands::document_cmd::elasticsearch_delete_all_documents,
-            commands::document_cmd::document_list_gridfs_buckets,
-            commands::document_cmd::document_create_gridfs_bucket,
-            commands::document_cmd::document_delete_gridfs_bucket,
-            commands::document_cmd::document_list_gridfs_files,
-            commands::document_cmd::document_download_gridfs_file,
-            commands::document_cmd::document_upload_gridfs_file,
-            commands::document_cmd::document_delete_gridfs_file,
-            commands::mongo_cmd::mongo_find_documents,
-            commands::mongo_cmd::mongo_parse_shell_command,
-            commands::mongo_cmd::mongo_find_one,
-            commands::mongo_cmd::mongo_explain_find,
-            commands::mongo_cmd::mongo_count_documents,
-            commands::mongo_cmd::mongo_server_version,
-            commands::mongo_cmd::mongo_collection_stats,
-            commands::mongo_cmd::mongo_aggregate_documents,
-            commands::mongo_cmd::mongo_distinct,
-            commands::mongo_cmd::mongo_list_index_specs,
-            commands::mongo_cmd::mongo_create_index,
-            commands::mongo_cmd::mongo_create_user,
-            commands::mongo_cmd::mongo_run_command,
-            commands::mongo_cmd::mongo_drop_indexes,
-            commands::document_cmd::document_insert_document,
-            commands::mongo_cmd::mongo_insert_document,
-            commands::mongo_cmd::mongo_insert_documents,
-            commands::document_cmd::document_update_document,
-            commands::mongo_cmd::mongo_update_document,
-            commands::mongo_cmd::mongo_update_documents,
-            commands::mongo_cmd::mongo_replace_document,
-            commands::mongo_cmd::mongo_bulk_write,
-            commands::document_cmd::document_delete_document,
-            commands::document_cmd::document_save_meilisearch_batch,
-            commands::document_cmd::meilisearch_search_documents,
-            commands::document_cmd::meilisearch_fetch_documents,
-            commands::document_cmd::meilisearch_get_document,
-            commands::document_cmd::meilisearch_get_index_settings,
-            commands::document_cmd::meilisearch_update_index_settings,
-            commands::document_cmd::meilisearch_get_index_stats,
-            commands::document_cmd::meilisearch_get_index_overview,
-            commands::document_cmd::meilisearch_create_index,
-            commands::document_cmd::meilisearch_delete_index,
-            commands::document_cmd::meilisearch_delete_all_documents,
-            commands::document_cmd::meilisearch_get_system_overview,
-            commands::document_cmd::meilisearch_list_keys,
-            commands::document_cmd::meilisearch_get_key,
-            commands::document_cmd::meilisearch_create_key,
-            commands::document_cmd::meilisearch_update_key,
-            commands::document_cmd::meilisearch_delete_key,
-            commands::document_cmd::meilisearch_get_tasks,
-            commands::document_cmd::meilisearch_get_task,
-            commands::document_cmd::meilisearch_cancel_tasks,
-            commands::document_cmd::meilisearch_delete_tasks,
-            commands::hbase_cmd::hbase_get_table_schema,
-            commands::hbase_cmd::hbase_scan_rows,
-            commands::hbase_cmd::hbase_get_row,
-            commands::hbase_cmd::hbase_put_row,
-            commands::hbase_cmd::hbase_delete_row,
-            commands::hbase_cmd::hbase_create_table,
-            commands::hbase_cmd::hbase_delete_table,
-            commands::mongo_cmd::mongo_delete_document,
-            commands::mongo_cmd::mongo_delete_documents,
-            commands::mongo_cmd::mongo_find_one_and_update,
-            commands::mongo_cmd::mongo_find_one_and_replace,
-            commands::mongo_cmd::mongo_find_one_and_delete,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_test_connection,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_tenants,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_tenant,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_create_tenant,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_update_tenant,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_tenant,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_namespaces,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_create_namespace,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_namespace,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_namespace_policies,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_topics,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_topics_page,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_create_topic,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_topic,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_update_partitions,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_topic_stats,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_topic_internal_stats,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_exchanges,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_exchanges_page,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_create_exchange,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_exchange,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_bindings,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_bind,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_unbind,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_subscriptions,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_enrich_subscriptions,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_kafka_consumer_group_snapshot,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_create_subscription,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_subscription,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_skip_messages,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_reset_cursor,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_clear_backlog,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_consumer_group_config,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_alter_consumer_group_config,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_peek_messages,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_expire_messages,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_producers,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_consumers,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_unload_topic,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_client_connections,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_client_channels,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_close_client_connection,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_set_publish_rate,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_set_dispatch_rate,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_set_subscribe_rate,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_set_backlog_quota,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_set_retention,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_effective_policies,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_grant_permission,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_revoke_permission,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_permissions,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_users,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_create_user,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_user,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_user_permissions,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_grant_user_permission,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_revoke_user_permission,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_policies,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_set_policy,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_delete_policy,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_overview,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_nodes,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_issue_token,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_list_token_records,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_backlog,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_cluster_info,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_broker_config,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_get_topic_route,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_alter_topic_config,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_skip_topic_accumulation,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_view_message,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_query_messages_by_key,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_query_messages_by_topic,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_query_message_trace,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_raw_request,
-            #[cfg(feature = "mq-admin")]
-            commands::mq_cmd::mq_send_message,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_get_broker_info,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_subscribe,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_save_topic_config,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_unsubscribe,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_delete_topic_config,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_publish,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_list_topics,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_list_saved_topic_configs,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_get_topic_tree,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_get_messages,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_clear_messages,
-            #[cfg(feature = "mq-admin")]
-            commands::mqtt_cmd::mqtt_delete_message,
-            commands::history::save_history,
-            commands::history::load_history,
-            commands::history::search_history,
-            commands::history::load_history_connection_options,
-            commands::history::clear_history,
-            commands::history::clear_history_by_source,
-            commands::history::delete_history_entry,
-            commands::task_history::load_task_runs,
-            commands::task_history::load_task_run,
-            commands::task_history::load_task_run_items,
             commands::app_relaunch::relaunch_app,
-            commands::transfer::start_transfer,
-            commands::transfer::preview_transfer_ownership,
-            commands::transfer::cancel_transfer,
-            commands::database_export::begin_database_backup_snapshot,
-            commands::database_export::export_database_sql,
-            commands::database_export::cancel_database_export,
-            commands::database_export::clear_database_export_cancellation,
-            commands::database_export::database_export_destination_needs_confirmation,
-            commands::database_export::record_database_export_destination,
-            commands::table_export::start_table_export,
-            commands::table_export::cancel_table_export,
-            commands::dameng_dump::start_dameng_dump,
-            commands::dameng_dump::cancel_dameng_dump,
-            commands::dameng_dump::resolve_dameng_dump_tool,
-            commands::query_result_export::start_query_result_export,
-            commands::query_result_export::create_query_result_temp_file,
-            commands::query_result_export::open_query_result_temp_file,
-            commands::query_result_export::cancel_query_result_export,
-            commands::csv_export::export_query_result_csv,
-            commands::csv_export::export_table_data_csv,
-            commands::xlsx_export::export_query_result_xlsx,
-            commands::xlsx_export::export_query_results_xlsx,
-            commands::text_export::export_query_result_json,
-            commands::text_export::export_query_result_markdown,
-            commands::text_export::export_query_result_html,
             commands::system_fonts::list_system_fonts,
             commands::ssh_config::list_ssh_config_hosts,
             commands::ssh_keys::list_local_ssh_keys,

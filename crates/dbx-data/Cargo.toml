@@ -1,0 +1,63 @@
+[package]
+name = "dbx-data"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = []
+test-support = ["dbx-core/test-support"]
+duckdb-sidecar = ["dbx-core/duckdb-sidecar"]
+
+[dependencies]
+dbx-core = { path = "../dbx-core", default-features = false }
+dbx-drivers = { path = "../dbx-drivers", default-features = false }
+dbx-sql = { path = "../dbx-sql", default-features = false }
+dbx-formats = { path = "../dbx-formats" }
+dbx-types = { path = "../dbx-types", default-features = false }
+dbx-platform = { path = "../dbx-platform", features = ["host-prompts"] }
+base64 = "0.22"
+bytes = "1"
+calamine = { version = "0.30.1", features = ["dates"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+crc = "3"
+csv = "1"
+deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
+encoding_rs = "0.8"
+flate2 = "1"
+fs2 = "0.4"
+futures = "0.3"
+log = "0.4"
+minijinja = "2"
+mongodb = { version = "3.2.5", features = ["socks5-proxy"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls", "client_ed25519", "chrono", "rust_decimal"] }
+percent-encoding = "2"
+quick-xml = "0.37"
+rayon = "1"
+regex = "1"
+rusqlite = { version = "0.32", default-features = false, features = ["load_extension", "backup", "functions", "column_decltype"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision", "preserve_order"] }
+sha1 = "0.10"
+sha2 = "0.10"
+sqlparser = { version = "0.62.0", features = ["visitor"] }
+ssfmt = { version = "0.1.2", default-features = false }
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+dbx-core = { path = "../dbx-core", default-features = false, features = ["test-support"] }
+dbx-drivers = { path = "../dbx-drivers", default-features = false, features = ["test-support"] }
+dbx-platform = { path = "../dbx-platform", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }
+zstd = "0.13"
+
+[target.'cfg(all(unix, not(target_os = "redox")))'.dependencies]
+nix = { version = "0.31.3", features = ["user"] }

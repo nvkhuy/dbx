@@ -2,10 +2,10 @@ mod commands;
 
 macro_rules! define_registry {
     ($($command:ident),+ $(,)?) => {
-        const COMMANDS: &[&str] = &[$(stringify!($command)),+];
+        pub const COMMANDS: &[&str] = &[$(stringify!($command)),+];
 
-        pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
-            tauri::generate_handler![$(commands::$command),+]
+        pub fn invoke_handler() -> Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> {
+            Box::new(tauri::generate_handler![$(commands::$command),+])
         }
     };
 }

@@ -15,7 +15,7 @@ const PAGE_SIZE: usize = 256;
 
 mod execution;
 mod transfer;
-pub(crate) use transfer::{
+pub use transfer::{
     capture_routine_transfer_context, claim_transfer_packages, prepare_transfer_packages, transfer_oracle_routine_core,
     PackageTransferPreflightError, RoutineTransferContext, RoutineTransferInput,
 };

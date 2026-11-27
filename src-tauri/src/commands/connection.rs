@@ -3183,19 +3183,3 @@ pub async fn connection_write_unlock_state(
 ) -> Result<WriteUnlockState, String> {
     Ok(WriteUnlockState { remaining_ms: state.write_unlock_windows.remaining_ms(&connection_id).await })
 }
-
-/// Check whether a connection has read-only protection enabled.
-/// Returns an error if the connection is read-only, preventing write operations.
-pub async fn ensure_connection_writable(
-    state: &Arc<AppState>,
-    connection_id: &str,
-    action: &str,
-) -> Result<(), String> {
-    if let Some(name) = dbx_core::query::connection_readonly_name(state, connection_id).await {
-        return Err(format!(
-            "Read-only mode: connection '{}' has read-only protection enabled. {} blocked.",
-            name, action
-        ));
-    }
-    Ok(())
-}

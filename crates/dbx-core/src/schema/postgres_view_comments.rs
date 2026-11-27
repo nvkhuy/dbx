@@ -58,7 +58,7 @@ fn append_comments(ddl: &str, schema: &str, name: &str, rows: &[Vec<Value>]) -> 
     Ok(format!("{};\n{}", ddl.trim_end().trim_end_matches(';'), comments.join("\n")))
 }
 
-pub(crate) async fn enrich_postgres_view_ddl_with_comments(
+pub async fn enrich_postgres_view_ddl_with_comments(
     state: &AppState,
     connection_id: &str,
     database: &str,

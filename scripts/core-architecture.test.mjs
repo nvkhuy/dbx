@@ -91,7 +91,7 @@ test("core owns application orchestration in real business directories", () => {
 
 test("transfer entrypoints delegate orchestration to the core runner", () => {
   const entrypoints = [
-    "src-tauri/src/commands/transfer.rs",
+    "crates/dbx-tauri-data/src/transfer.rs",
     "crates/dbx-web/src/routes/transfer.rs",
   ];
   const orchestrationCalls = [

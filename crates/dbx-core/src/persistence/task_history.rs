@@ -6,11 +6,11 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::AppState;
-use crate::data::transfer::{
+use crate::persistence::storage::Storage;
+use crate::transfer_types::{
     TransferContent, TransferMode, TransferObjectOutcome, TransferOwnershipPolicy, TransferProgress, TransferRequest,
     TransferStatus, TransferTableNameCase,
 };
-use crate::persistence::storage::Storage;
 
 const HISTORY_STORAGE_UNAVAILABLE: &str = "Task history storage is unavailable.";
 const ITEM_FAILED_SUMMARY: &str = "Transfer item failed.";
@@ -950,7 +950,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<TaskItemKind>(&wire).unwrap(), kind);
         }
     }
-    use crate::data::transfer::{
+    use crate::transfer_types::{
         TransferColumnNameCase, TransferMode, TransferObjectSelection, TransferOwnershipPolicy, TransferTableNameCase,
     };
 

@@ -1,12 +1,12 @@
 use super::*;
-use crate::data::transfer::{oracle_object_source_query, rewrite_oracle_schema_qualifier, TransferObjectKind};
+use crate::transfer_types::{oracle_object_source_query, rewrite_oracle_schema_qualifier, TransferObjectKind};
 use dbx_sql::object_source_sql::{prepare_oracle_routine_definition, OracleRoutineDefinitionInput};
 
 mod packages;
-pub(crate) use packages::{claim_transfer_packages, prepare_transfer_packages, PackageTransferPreflightError};
+pub use packages::{claim_transfer_packages, prepare_transfer_packages, PackageTransferPreflightError};
 pub use packages::{OraclePackageTransferPreview, OraclePackageTransferRequest};
 
-pub(crate) struct RoutineTransferInput {
+pub struct RoutineTransferInput {
     pub source_connection_id: String,
     pub source_database: String,
     pub identity: RoutineIdentity,
@@ -15,14 +15,14 @@ pub(crate) struct RoutineTransferInput {
     pub target_owner: String,
 }
 
-pub(crate) struct RoutineTransferContext {
+pub struct RoutineTransferContext {
     source_config: ConnectionConfig,
     target_config: ConnectionConfig,
     source_generation: u64,
     target_generation: u64,
 }
 
-pub(crate) async fn capture_routine_transfer_context(
+pub async fn capture_routine_transfer_context(
     state: &AppState,
     source_id: &str,
     target_id: &str,
@@ -86,7 +86,7 @@ async fn transfer_definition(
     Ok(source)
 }
 
-pub(crate) async fn transfer_oracle_routine_core(
+pub async fn transfer_oracle_routine_core(
     state: &AppState,
     context: &RoutineTransferContext,
     input: RoutineTransferInput,

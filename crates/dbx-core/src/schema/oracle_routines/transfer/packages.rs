@@ -1,14 +1,14 @@
 use super::super::operations::{RoutineOperationPin, RoutineWriteBinding};
 use super::*;
-use crate::data::transfer::oracle_table_contract::{self, FrozenTableDdl, LengthSemantics};
-use crate::data::transfer::{
+use crate::transfer_types::oracle_table_contract::{self, FrozenTableDdl, LengthSemantics};
+use crate::transfer_types::{
     validate_transfer_database_pair, validate_transfer_request, TransferContent, TransferRequest,
 };
 use std::collections::HashSet;
 
 mod external_types;
 mod pending;
-pub(crate) use pending::PackageTransfer;
+pub use pending::PackageTransfer;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +41,7 @@ pub struct PendingPackageTables {
 }
 
 #[derive(Debug)]
-pub(crate) struct PackageTransferPreflightError {
+pub struct PackageTransferPreflightError {
     message: String,
     preview: Option<Box<OraclePackageTransferPreview>>,
 }
@@ -59,8 +59,8 @@ impl From<&str> for PackageTransferPreflightError {
 }
 
 impl PackageTransferPreflightError {
-    pub(crate) fn into_progress(self, request: &TransferRequest) -> crate::data::transfer::TransferProgress {
-        use crate::data::transfer::{TransferProgress, TransferStatus};
+    pub fn into_progress(self, request: &TransferRequest) -> crate::transfer_types::TransferProgress {
+        use crate::transfer_types::{TransferProgress, TransferStatus};
         TransferProgress {
             oracle_package_approval: None,
             oracle_routine_operation: None,
@@ -78,7 +78,7 @@ impl PackageTransferPreflightError {
     }
 }
 
-pub(crate) struct ApprovedPackageTransfer<'a> {
+pub struct ApprovedPackageTransfer<'a> {
     writes: Vec<(String, RoutineWriteBinding)>,
     skipped: Vec<RoutineIdentity>,
     _pins: Vec<RoutineOperationPin<'a>>,
@@ -98,17 +98,17 @@ impl ApprovedPackageTransfer<'_> {
         execution::execute_prepared_inline(state, id, &binding.sql).await
     }
 
-    pub(crate) async fn run<F>(
+    pub async fn run<F>(
         &self,
         state: &AppState,
         request: &TransferRequest,
         prerequisites_succeeded: bool,
         mut progress: F,
-    ) -> (crate::data::transfer::TransferObjectOutcome, bool)
+    ) -> (crate::transfer_types::TransferObjectOutcome, bool)
     where
-        F: FnMut(crate::data::transfer::TransferProgress),
+        F: FnMut(crate::transfer_types::TransferProgress),
     {
-        use crate::data::transfer::{is_cancelled, TransferObjectOutcome, TransferProgress, TransferStatus};
+        use crate::transfer_types::{is_cancelled, TransferObjectOutcome, TransferProgress, TransferStatus};
         let label = |identity: &RoutineIdentity| {
             format!(
                 "{}:{}",
@@ -336,8 +336,8 @@ async fn read_transfer_package_input(
     if !request.has_package_selection() {
         return Ok(None);
     }
-    let source_product = crate::data::transfer::get_db_type(state, &request.source_connection_id).await?;
-    let target_product = crate::data::transfer::get_db_type(state, &request.target_connection_id).await?;
+    let source_product = crate::transfer_types::get_db_type(state, &request.source_connection_id).await?;
+    let target_product = crate::transfer_types::get_db_type(state, &request.target_connection_id).await?;
     validate_transfer_database_pair(request, &source_product, &target_product)?;
     if source_product == DatabaseType::Xugu && target_product == DatabaseType::Xugu && request.oracle_packages.is_none()
     {
@@ -424,10 +424,10 @@ async fn read_transfer_package_input(
     Ok(Some((input, skipped)))
 }
 
-pub(crate) async fn prepare_transfer_packages(
+pub async fn prepare_transfer_packages(
     state: &AppState,
     request: &TransferRequest,
-    structure: Option<&mut crate::data::transfer::TransferStructurePreview>,
+    structure: Option<&mut crate::transfer_types::TransferStructurePreview>,
 ) -> Result<Option<OraclePackageTransferPreview>, String> {
     let Some((mut input, skipped)) = read_transfer_package_input(state, request).await? else {
         return Ok(None);
@@ -534,7 +534,7 @@ async fn prepare_pending_tables(
     request: &TransferRequest,
     endpoint: &RoutineEndpoint,
     source: &RoutineEndpoint,
-    structure: &mut crate::data::transfer::TransferStructurePreview,
+    structure: &mut crate::transfer_types::TransferStructurePreview,
     candidates: &[(usize, super::super::references::PlannedRelation)],
     used: &std::collections::BTreeSet<usize>,
     dependency_manifest: Value,
@@ -668,10 +668,10 @@ async fn read_target_length_choice(catalog: &impl RoutineCatalog) -> Result<Leng
     }
 }
 
-pub(crate) async fn claim_transfer_packages<'a>(
+pub async fn claim_transfer_packages<'a>(
     state: &'a AppState,
     request: &TransferRequest,
-    structure: Option<&mut crate::data::transfer::TransferStructurePreview>,
+    structure: Option<&mut crate::transfer_types::TransferStructurePreview>,
 ) -> Result<Option<PackageTransfer<'a>>, PackageTransferPreflightError> {
     if !request.has_package_selection() {
         return Ok(None);
@@ -795,10 +795,10 @@ mod tests {
         sql: &str,
     ) -> (
         TransferRequest,
-        crate::data::transfer::TransferStructurePreview,
+        crate::transfer_types::TransferStructurePreview,
         Vec<(usize, super::super::super::references::PlannedRelation)>,
     ) {
-        use crate::data::transfer::{TransferStructurePreview, TransferStructurePreviewTable};
+        use crate::transfer_types::{TransferStructurePreview, TransferStructurePreviewTable};
         let request = serde_json::from_value(json!({
             "transferId":"mixed", "sourceConnectionId":"S", "sourceDatabase":"tenant", "sourceSchema":"S",
             "targetConnectionId":"T", "targetDatabase":"tenant", "targetSchema":"T", "tables":["ORIGINAL"],
@@ -1006,10 +1006,10 @@ mod tests {
             packages.run(&state, &request, false, |_| panic!("Failed tables cannot emit package approval")).await;
         assert!(!cancelled && error.is_none());
         assert!(outcome.transferred.is_empty() && outcome.failed.is_empty());
-        crate::data::transfer::set_cancelled(&request.transfer_id).await;
+        crate::transfer_types::set_cancelled(&request.transfer_id).await;
         let (outcome, cancelled, error) =
             packages.run(&state, &request, true, |_| panic!("Cancellation cannot emit package approval")).await;
-        crate::data::transfer::clear_cancelled(&request.transfer_id).await;
+        crate::transfer_types::clear_cancelled(&request.transfer_id).await;
         assert!(cancelled && error.is_none());
         assert!(outcome.transferred.is_empty() && outcome.failed.is_empty());
     }
@@ -1089,7 +1089,7 @@ mod tests {
         .unwrap();
         let progress = require_ready_transfer_preview(preview).unwrap_err().into_progress(&request);
         assert!(progress.terminal);
-        assert!(matches!(progress.status, crate::data::transfer::TransferStatus::Error));
+        assert!(matches!(progress.status, crate::transfer_types::TransferStatus::Error));
         assert_eq!(progress.table_index, 0);
         assert_eq!(progress.rows_transferred, 0);
         assert_eq!(serde_json::to_value(progress).unwrap()["oraclePackagePreflight"], expected);
@@ -1213,7 +1213,7 @@ mod tests {
         })).unwrap();
         assert!(prepare_transfer_packages(&state, &request, None).await.unwrap().is_none());
         assert!(claim_transfer_packages(&state, &request, None).await.unwrap().is_none());
-        request.objects.as_mut().unwrap().push(crate::data::transfer::TransferObjectSelection {
+        request.objects.as_mut().unwrap().push(crate::transfer_types::TransferObjectSelection {
             object_type: TransferObjectKind::PackageBody,
             names: vec!["P".into()],
         });
@@ -1293,10 +1293,10 @@ mod tests {
         assert!(!cancelled);
         assert_eq!(outcome.skipped, vec!["Package:Existing.With.Dot😀"]);
         assert!(outcome.transferred.is_empty() && outcome.failed.is_empty());
-        crate::data::transfer::set_cancelled(&request.transfer_id).await;
+        crate::transfer_types::set_cancelled(&request.transfer_id).await;
         let (outcome, cancelled) =
             approved.run(&state, &request, true, |_| panic!("Cancellation must prevent package dispatch")).await;
-        crate::data::transfer::clear_cancelled(&request.transfer_id).await;
+        crate::transfer_types::clear_cancelled(&request.transfer_id).await;
         assert!(cancelled);
         assert!(outcome.transferred.is_empty() && outcome.failed.is_empty());
         assert!(ids.iter().all(|id| registry.observe(id).operation.is_some_and(|operation| operation.lifecycle

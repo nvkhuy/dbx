@@ -1,0 +1,11 @@
+[package]
+name = "dbx-tauri-redis"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88.0"
+publish = false
+
+[dependencies]
+dbx-core = { path = "../dbx-core", default-features = false }
+dbx-tauri-common = { path = "../dbx-tauri-common" }
+tauri = "2.10.3"
