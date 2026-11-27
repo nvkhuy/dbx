@@ -114,10 +114,10 @@ describe("driverStoreFocusForInstallError", () => {
   });
 
   it("resolves the driver key from the driver profile", () => {
-    expect(driverStoreFocusForInstallError("kafka driver is not installed. Please install it from the Driver Manager.", "mq", "kafka")).toEqual({
-      target: "driver",
-      driver: "kafka",
-    });
+    expect(agentDriverInstallKey("mq", "kafka")).toBeUndefined();
+    expect(showAgentDriverInstallHint("mq", [], "kafka")).toBe(false);
+    expect(agentDriverInstallKey("mq", "rabbitmq")).toBeUndefined();
+    expect(showAgentDriverInstallHint("mq", [], "rabbitmq")).toBe(false);
     expect(driverStoreFocusForInstallError("rocketmq driver is not installed. Please install it from the Driver Manager.", "mq", "rocketmq")).toEqual({
       target: "driver",
       driver: "rocketmq",

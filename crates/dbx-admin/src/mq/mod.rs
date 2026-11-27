@@ -202,9 +202,7 @@ async fn build_adapter(
             Ok(Arc::new(adapter))
         }
         MqSystemKindInternal::Kafka => {
-            let launch = agent_launch
-                .ok_or("Kafka adapter requires an agent launch spec. The Kafka agent driver is not installed or not configured.")?;
-            let adapter = KafkaAdmin::new(mqc, launch).await?;
+            let adapter = KafkaAdmin::new(mqc).await?;
             Ok(Arc::new(adapter))
         }
         MqSystemKindInternal::RocketMq => {
@@ -215,10 +213,7 @@ async fn build_adapter(
             Ok(Arc::new(adapter))
         }
         MqSystemKindInternal::RabbitMq => {
-            let launch = agent_launch.ok_or(
-                "RabbitMQ adapter requires an agent launch spec. The RabbitMQ agent driver is not installed or not configured.",
-            )?;
-            let adapter = RabbitMqAdmin::new(mqc, launch).await?;
+            let adapter = RabbitMqAdmin::new(mqc).await?;
             Ok(Arc::new(adapter))
         }
     }

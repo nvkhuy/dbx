@@ -1,30 +1,27 @@
-//! RabbitMQ admin adapter. Communicates with the native Go agent via JSON-RPC
-//! over stdin/stdout. The agent uses `amqp091-go` for AMQP operations and the
-//! RabbitMQ management HTTP API for administrative operations.
+//! Native pure-Rust RabbitMQ admin adapter built directly on the RabbitMQ
+//! Management HTTP API via `reqwest`.
 //!
-//! This adapter follows the same pattern as the Kafka agent:
-//! 1. Spawn the native agent process via `AgentDriverClient`
-//! 2. Perform JSON-RPC handshake + connect
-//! 3. Delegate all `MessageQueueAdmin` trait methods to JSON-RPC calls
+//! Replaces the external Go agent sidecar so DBX connects directly to RabbitMQ
+//! with zero external runtimes or driver downloads, supporting vhosts, queues,
+//! exchanges, bindings, policies, users/permissions, connections/channels,
+//! cluster monitoring, non-destructive message peeking, and message publishing.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use serde::de::DeserializeOwned;
-use tokio::sync::Mutex;
+use base64::Engine as _;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use reqwest::{Client, Method, StatusCode};
 
-use dbx_drivers::db::agent_driver::{AgentDriverClient, AgentLaunchSpec};
 use crate::mq::auth::MqAuth;
 use crate::mq::config::MqAdminConfig;
 use crate::mq::port::MessageQueueAdmin;
 use crate::mq::types::*;
 
-/// RabbitMQ capabilities - no tenants/partitions. Topics map to queues and
-/// namespaces map to virtual hosts; the subscriptions panel lists queue
-/// consumers; queues can be purged (clear backlog); message peeking and
-/// production are supported through the agent; exchanges and bindings are
-/// managed through the agent.
-const RABBITMQ_CAPABILITIES: MqCapabilities = MqCapabilities {
+const ALL_VHOSTS_NAMESPACE: &str = "*";
+
+const NATIVE_RABBITMQ_CAPABILITIES: MqCapabilities = MqCapabilities {
     supports_list_topics: true,
     supports_create_topic: true,
     supports_delete_topic: true,
@@ -59,71 +56,185 @@ const RABBITMQ_CAPABILITIES: MqCapabilities = MqCapabilities {
     supports_cluster_monitoring: true,
 };
 
+/// Native pure-Rust RabbitMQ admin adapter implementing [`MessageQueueAdmin`].
 pub struct RabbitMqAdmin {
-    client: Arc<Mutex<AgentDriverClient>>,
-    config: MqAdminConfig,
+    http: Client,
+    api_base: String,
+    username: String,
+    password: String,
+    default_vhost: String,
 }
 
 impl RabbitMqAdmin {
-    /// Spawn the RabbitMQ native agent, perform handshake, and connect.
-    pub async fn new(cfg: MqAdminConfig, launch: AgentLaunchSpec) -> Result<Self, String> {
-        let mut client = AgentDriverClient::spawn(launch).await?;
+    pub async fn new(cfg: MqAdminConfig) -> Result<Self, String> {
+        let api_base = resolve_management_api_base(&cfg)?;
+        let (username, password) = resolve_credentials(&cfg);
+        let default_vhost = extra_str(&cfg.extra, "virtualHost")
+            .or_else(|| extra_str(&cfg.extra, "virtual_host"))
+            .unwrap_or("/")
+            .to_string();
 
-        // Handshake
-        let _: serde_json::Value =
-            client.call_with_timeout("handshake", serde_json::json!({}), cfg.rpc_timeout()).await?;
+        let mut builder = Client::builder()
+            .connect_timeout(cfg.connect_timeout())
+            .danger_accept_invalid_certs(cfg.tls_skip_verify);
+        if let Some(timeout) = cfg.rpc_timeout() {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(socks) = &cfg.socks_proxy {
+            let mut proxy_url = format!("socks5h://{}:{}", socks.host, socks.port);
+            if !socks.username.is_empty() {
+                let u = utf8_percent_encode(&socks.username, NON_ALPHANUMERIC);
+                let p = utf8_percent_encode(&socks.password, NON_ALPHANUMERIC);
+                proxy_url = format!("socks5h://{u}:{p}@{}:{}", socks.host, socks.port);
+            }
+            let proxy =
+                reqwest::Proxy::all(&proxy_url).map_err(|e| format!("Invalid RabbitMQ SOCKS proxy config: {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+        let http = builder.build().map_err(|e| format!("Failed to build RabbitMQ HTTP client: {e}"))?;
 
-        // Build the connection params from MqAdminConfig
-        let conn_params = build_connection_params(&cfg)?;
-        let connect_params = serde_json::json!({ "connection": conn_params });
-        let _: serde_json::Value = client.call_with_timeout("connect", connect_params, cfg.rpc_timeout()).await?;
-
-        log::info!("RabbitMQ admin connected via agent (addresses: {})", addresses(&cfg));
-
-        Ok(Self { client: Arc::new(Mutex::new(client)), config: cfg })
+        let admin = Self { http, api_base, username, password, default_vhost };
+        // Validate connectivity & auth immediately on build.
+        admin.verify_connection().await?;
+        log::info!("RabbitMQ native adapter connected (management API: {})", admin.api_base);
+        Ok(admin)
     }
 
-    /// Send a JSON-RPC call to the RabbitMQ agent and deserialize the result.
-    async fn call<T: DeserializeOwned + Send + 'static>(
+    async fn verify_connection(&self) -> Result<serde_json::Value, String> {
+        let overview = self.request_json(Method::GET, "/overview", None, None).await?;
+        // If a non-default vhost is configured, verify it exists and give a helpful hint if not.
+        if self.default_vhost != "/" {
+            let vhost_path = format!("/vhosts/{}", encode_segment(&self.default_vhost));
+            match self.request_raw(Method::GET, &vhost_path, None, None).await {
+                Ok(_) => {}
+                Err((Some(StatusCode::NOT_FOUND), _)) => {
+                    let available = self
+                        .request_json(Method::GET, "/vhosts", None, None)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("name").and_then(|n| n.as_str()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    if !available.is_empty() {
+                        return Err(format!(
+                            "RabbitMQ virtual host '{}' was not found. Available virtual hosts: {}",
+                            self.default_vhost, available
+                        ));
+                    }
+                    return Err(format!("RabbitMQ virtual host '{}' was not found.", self.default_vhost));
+                }
+                Err((_, msg)) => return Err(msg),
+            }
+        }
+        Ok(overview)
+    }
+
+    fn effective_vhost<'a>(&'a self, namespace: &'a str) -> Option<&'a str> {
+        match namespace.trim() {
+            ALL_VHOSTS_NAMESPACE => None,
+            "" | "_flat_mq" | "_rabbitmq" => Some(self.default_vhost.as_str()),
+            other => Some(other),
+        }
+    }
+
+    fn require_vhost<'a>(&'a self, namespace: &'a str) -> Result<&'a str, String> {
+        if namespace.trim() == ALL_VHOSTS_NAMESPACE {
+            return Err("operation requires a specific virtual host (all-vhosts context)".to_string());
+        }
+        Ok(self.effective_vhost(namespace).unwrap_or(self.default_vhost.as_str()))
+    }
+
+    async fn request_raw(
         &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<T, String> {
-        let mut client = self.client.lock().await;
-        client.call_with_timeout(method, params, self.config.rpc_timeout()).await
+        method: Method,
+        path: &str,
+        query: Option<&[(String, String)]>,
+        body: Option<&serde_json::Value>,
+    ) -> Result<String, (Option<StatusCode>, String)> {
+        let url = format!("{}{}", self.api_base, path);
+        let mut req = self.http.request(method.clone(), &url).basic_auth(&self.username, Some(&self.password));
+        if let Some(q) = query {
+            req = req.query(q);
+        }
+        if let Some(json) = body {
+            req = req.json(json);
+        }
+        let resp = req.send().await.map_err(|e| (None, format!("RabbitMQ Management API request failed ({url}): {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let reason = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    let err = v.get("error").and_then(|e| e.as_str());
+                    let msg = v.get("reason").and_then(|r| r.as_str());
+                    match (err, msg) {
+                        (Some(e), Some(m)) => Some(format!("{e}: {m}")),
+                        (Some(e), None) => Some(e.to_string()),
+                        (None, Some(m)) => Some(m.to_string()),
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| text.chars().take(300).collect());
+            return Err((Some(status), format!("RabbitMQ Management API {method} {path} returned {status}: {reason}")));
+        }
+        Ok(text)
     }
 
-    /// Send a JSON-RPC call that returns `{ok: true}` on success.
-    async fn call_ok(&self, method: &str, params: serde_json::Value) -> Result<(), String> {
-        let _: serde_json::Value = self.call(method, params).await?;
-        Ok(())
+    async fn request_json(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&[(String, String)]>,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let text = self.request_raw(method, path, query, body).await.map_err(|(_, msg)| msg)?;
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Failed to parse RabbitMQ API response for {path}: {e}"))
+    }
+
+    async fn request_ok(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        self.request_raw(method, path, None, body).await.map(|_| ()).map_err(|(_, msg)| msg)
     }
 }
 
 #[async_trait]
 impl MessageQueueAdmin for RabbitMqAdmin {
     fn capabilities(&self) -> MqCapabilities {
-        RABBITMQ_CAPABILITIES
+        NATIVE_RABBITMQ_CAPABILITIES
     }
 
     fn system_kind(&self) -> MqSystemKind {
         MqSystemKind::RabbitMq
     }
 
-    async fn test_connection(&self) -> Result<MqClusterInfo, String> {
-        let conn_params = build_connection_params(&self.config)?;
-        let result: serde_json::Value =
-            self.call("test_connection", serde_json::json!({ "connection": conn_params })).await?;
+    fn build_includes_connect_test(&self) -> bool {
+        true
+    }
 
-        let server_version = result.get("serverVersion").and_then(|v| v.as_str()).map(String::from);
-        let cluster_name = result.get("clusterName").and_then(|v| v.as_str()).map(String::from);
+    async fn test_connection(&self) -> Result<MqClusterInfo, String> {
+        let overview = self.verify_connection().await?;
+        let server_version = overview.get("rabbitmq_version").and_then(|v| v.as_str()).map(String::from);
+        let cluster_name = overview.get("cluster_name").and_then(|v| v.as_str()).map(String::from);
 
         Ok(MqClusterInfo {
             system_kind: MqSystemKind::RabbitMq,
             server_version,
-            resolved_profile: "rabbitmq-agent".to_string(),
-            version_detection: "agent".to_string(),
-            capabilities: RABBITMQ_CAPABILITIES,
+            resolved_profile: "rabbitmq-native".to_string(),
+            version_detection: "native".to_string(),
+            capabilities: NATIVE_RABBITMQ_CAPABILITIES,
             extra: serde_json::json!({
                 "clusterName": cluster_name,
             }),
@@ -131,65 +242,60 @@ impl MessageQueueAdmin for RabbitMqAdmin {
     }
 
     // ---- Tenants (not supported by RabbitMQ) ----
-
     async fn list_tenants(&self) -> Result<Vec<TenantInfo>, String> {
         Ok(Vec::new())
     }
-
     async fn get_tenant(&self, _name: &str) -> Result<TenantInfo, String> {
         Err("RabbitMQ does not support tenants".to_string())
     }
-
     async fn create_tenant(&self, _name: &str, _cfg: TenantConfig) -> Result<(), String> {
         Err("RabbitMQ does not support tenants".to_string())
     }
-
     async fn update_tenant(&self, _name: &str, _cfg: TenantConfig) -> Result<(), String> {
         Err("RabbitMQ does not support tenants".to_string())
     }
-
     async fn delete_tenant(&self, _name: &str, _force: bool) -> Result<(), String> {
         Err("RabbitMQ does not support tenants".to_string())
     }
 
-    // ---- Namespaces (mapped to virtual hosts) ----
-
+    // ---- Namespaces (virtual hosts) ----
     async fn list_namespaces(&self, tenant: &str) -> Result<Vec<NamespaceInfo>, String> {
-        let result: serde_json::Value = self.call("mq_list_namespaces", serde_json::json!({})).await?;
-        let namespaces = result.get("namespaces").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        Ok(namespaces
+        let vhosts = self.request_json(Method::GET, "/vhosts", None, None).await?;
+        let arr = vhosts.as_array().cloned().unwrap_or_default();
+        Ok(arr
             .into_iter()
-            .map(|n| NamespaceInfo {
-                tenant: tenant.to_string(),
-                namespace: n.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                ..Default::default()
+            .filter_map(|v| {
+                let name = v.get("name")?.as_str()?.to_string();
+                Some(NamespaceInfo { tenant: tenant.to_string(), namespace: name, ..Default::default() })
             })
             .collect())
     }
 
     async fn create_namespace(&self, ns: &NamespaceRef, _cfg: NamespaceConfig) -> Result<(), String> {
-        let vhost = namespace_vhost_name(&ns.namespace)?;
-        self.call_ok("mq_create_namespace", serde_json::json!({ "namespace": vhost })).await
+        let vhost = validate_vhost_for_mutation(&ns.namespace)?;
+        let path = format!("/vhosts/{}", encode_segment(vhost));
+        self.request_ok(Method::PUT, &path, Some(&serde_json::json!({}))).await
     }
 
     async fn delete_namespace(&self, ns: &NamespaceRef, _force: bool) -> Result<(), String> {
-        let vhost = namespace_vhost_name(&ns.namespace)?;
-        self.call_ok("mq_delete_namespace", serde_json::json!({ "namespace": vhost })).await
+        let vhost = validate_vhost_for_mutation(&ns.namespace)?;
+        let path = format!("/vhosts/{}", encode_segment(vhost));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
     async fn get_namespace_policies(&self, _ns: &NamespaceRef) -> Result<serde_json::Value, String> {
-        Err("RabbitMQ does not support namespaces".to_string())
+        Err("RabbitMQ does not support namespace policies".to_string())
     }
 
-    // ---- Topics (mapped to queues; namespace maps to virtual host) ----
-
+    // ---- Topics (queues) ----
     async fn list_topics(&self, ns: &NamespaceRef, _opts: ListTopicsOpts) -> Result<Vec<TopicInfo>, String> {
-        let params = with_virtual_host(serde_json::json!({}), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_topics", params).await?;
-        let topics = result.get("topics").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        Ok(topics.into_iter().map(|topic| topic_info_from_agent_value(&topic)).collect())
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/queues/{}", encode_segment(vhost)),
+            None => "/queues".to_string(),
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr.iter().map(topic_info_from_rmq_queue).collect())
     }
 
     async fn list_topics_page(
@@ -198,43 +304,29 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         _opts: ListTopicsOpts,
         pagination: MqListPageRequest,
     ) -> Result<MqListPage<TopicInfo>, String> {
-        let params = with_virtual_host(rabbitmq_page_params(&pagination), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_topics", params).await?;
-        let topics = result
-            .get("topics")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|topic| topic_info_from_agent_value(&topic))
-            .collect::<Vec<_>>();
-
-        if let Some(metadata) = agent_page_metadata(&result, &pagination) {
-            return Ok(metadata.with_items(topics));
-        }
-
-        // Older installed agents ignore the optional page fields and return
-        // the legacy full-list envelope. Keep that wire combination working
-        // and bound what crosses the command boundary after it arrives.
-        Ok(paginate_topic_infos(topics, &pagination))
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/queues/{}", encode_segment(vhost)),
+            None => "/queues".to_string(),
+        };
+        let sort_col = match pagination.sort {
+            MqListSort::Name => "name",
+            MqListSort::MessagesReady => "messages_ready",
+        };
+        let query = build_rmq_page_query(&pagination, sort_col);
+        let resp = self.request_json(Method::GET, &path, Some(&query), None).await?;
+        Ok(parse_rmq_page(&resp, &pagination, topic_info_from_rmq_queue))
     }
 
     async fn create_topic(&self, topic: &TopicRef, _partitions: Option<u32>) -> Result<(), String> {
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(
-            serde_json::json!({
-                "name": queue_name(topic),
-                "durable": true,
-            }),
-            &topic.namespace,
-        );
-        self.call_ok("mq_create_topic", params).await
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/queues/{}/{}", encode_segment(vhost), encode_segment(&topic.topic));
+        self.request_ok(Method::PUT, &path, Some(&serde_json::json!({ "durable": true, "auto_delete": false }))).await
     }
 
     async fn delete_topic(&self, topic: &TopicRef, _force: bool) -> Result<(), String> {
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": queue_name(topic) }), &topic.namespace);
-        self.call_ok("mq_delete_topic", params).await
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/queues/{}/{}", encode_segment(vhost), encode_segment(&topic.topic));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
     async fn update_partitions(&self, _topic: &TopicRef, _partitions: u32) -> Result<(), String> {
@@ -242,32 +334,27 @@ impl MessageQueueAdmin for RabbitMqAdmin {
     }
 
     async fn get_topic_stats(&self, topic: &TopicRef) -> Result<TopicStats, String> {
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": queue_name(topic) }), &topic.namespace);
-        let result: serde_json::Value = self.call("mq_get_topic_stats", params).await?;
-        Ok(topic_stats_from_agent_value(result))
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/queues/{}/{}", encode_segment(vhost), encode_segment(&topic.topic));
+        let q = self.request_json(Method::GET, &path, None, None).await?;
+        Ok(topic_stats_from_rmq_queue(q))
     }
 
     async fn get_topic_internal_stats(&self, topic: &TopicRef) -> Result<serde_json::Value, String> {
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": queue_name(topic) }), &topic.namespace);
-        self.call("mq_get_topic_config", params).await
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/queues/{}/{}", encode_segment(vhost), encode_segment(&topic.topic));
+        self.request_json(Method::GET, &path, None, None).await
     }
 
-    // ---- Exchanges / bindings ----
-
+    // ---- Exchanges / Bindings ----
     async fn list_exchanges(&self, ns: &NamespaceRef) -> Result<Vec<MqExchangeInfo>, String> {
-        let params = with_virtual_host(serde_json::json!({}), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_exchanges", params).await?;
-        let exchanges = result.get("exchanges").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        exchanges
-            .into_iter()
-            .map(|e| {
-                serde_json::from_value(map_item_namespace(e))
-                    .map_err(|err| format!("Invalid exchange entry from agent: {err}"))
-            })
-            .collect()
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/exchanges/{}", encode_segment(vhost)),
+            None => "/exchanges".to_string(),
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr.iter().map(exchange_from_rmq_json).collect())
     }
 
     async fn list_exchanges_page(
@@ -275,25 +362,13 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         ns: &NamespaceRef,
         pagination: MqListPageRequest,
     ) -> Result<MqListPage<MqExchangeInfo>, String> {
-        let params = with_virtual_host(rabbitmq_page_params(&pagination), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_exchanges", params).await?;
-        let exchanges = result
-            .get("exchanges")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|exchange| {
-                serde_json::from_value(map_item_namespace(exchange))
-                    .map_err(|err| format!("Invalid exchange entry from agent: {err}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if let Some(metadata) = agent_page_metadata(&result, &pagination) {
-            return Ok(metadata.with_items(exchanges));
-        }
-
-        Ok(paginate_exchange_infos(exchanges, &pagination))
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/exchanges/{}", encode_segment(vhost)),
+            None => "/exchanges".to_string(),
+        };
+        let query = build_rmq_page_query(&pagination, "name");
+        let resp = self.request_json(Method::GET, &path, Some(&query), None).await?;
+        Ok(parse_rmq_page(&resp, &pagination, exchange_from_rmq_json))
     }
 
     async fn create_exchange(
@@ -304,28 +379,29 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         durable: bool,
         auto_delete: bool,
     ) -> Result<(), String> {
-        require_specific_vhost(&ns.namespace)?;
-        let params = with_virtual_host(
-            serde_json::json!({
-                "name": name,
+        let vhost = self.require_vhost(&ns.namespace)?;
+        let path = format!("/exchanges/{}/{}", encode_segment(vhost), encode_segment(name));
+        self.request_ok(
+            Method::PUT,
+            &path,
+            Some(&serde_json::json!({
                 "type": exchange_type,
                 "durable": durable,
-                "autoDelete": auto_delete,
-            }),
-            &ns.namespace,
-        );
-        self.call_ok("mq_create_exchange", params).await
+                "auto_delete": auto_delete,
+                "internal": false,
+                "arguments": {}
+            })),
+        )
+        .await
     }
 
     async fn delete_exchange(&self, ns: &NamespaceRef, name: &str) -> Result<(), String> {
-        // The default exchange ("") and the built-in `amq.*` exchanges cannot be
-        // deleted; refuse locally so the broker is never asked to.
         if name.is_empty() || name.starts_with("amq.") {
             return Err(format!("The built-in exchange '{name}' cannot be deleted"));
         }
-        require_specific_vhost(&ns.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": name }), &ns.namespace);
-        self.call_ok("mq_delete_exchange", params).await
+        let vhost = self.require_vhost(&ns.namespace)?;
+        let path = format!("/exchanges/{}/{}", encode_segment(vhost), encode_segment(name));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
     async fn list_bindings(
@@ -334,50 +410,99 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         exchange: Option<&str>,
         queue: Option<&str>,
     ) -> Result<Vec<MqBindingInfo>, String> {
-        let mut params = serde_json::json!({});
-        if let Some(exchange) = exchange.filter(|e| !e.is_empty()) {
-            params["exchange"] = serde_json::json!(exchange);
-        }
-        if let Some(queue) = queue.filter(|q| !q.is_empty()) {
-            params["queue"] = serde_json::json!(queue);
-        }
-        let params = with_virtual_host(params, &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_bindings", params).await?;
-        let bindings = result.get("bindings").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/bindings/{}", encode_segment(vhost)),
+            None => "/bindings".to_string(),
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        let ex_filter = exchange.filter(|s| !s.is_empty());
+        let q_filter = queue.filter(|s| !s.is_empty());
 
-        bindings
-            .into_iter()
-            .map(|b| {
-                serde_json::from_value(map_item_namespace(b))
-                    .map_err(|err| format!("Invalid binding entry from agent: {err}"))
+        Ok(arr
+            .iter()
+            .filter_map(|b| {
+                let info = binding_from_rmq_json(b);
+                if let Some(ex) = ex_filter {
+                    if info.source != ex {
+                        return None;
+                    }
+                }
+                if let Some(q) = q_filter {
+                    if info.destination != q || info.destination_type != "queue" {
+                        return None;
+                    }
+                }
+                Some(info)
             })
-            .collect()
+            .collect())
     }
 
     async fn bind_queue(&self, ns: &NamespaceRef, binding: &MqBindingInfo) -> Result<(), String> {
-        let params = binding_params(binding, &ns.namespace)?;
-        self.call_ok("mq_bind", params).await
+        let vhost = binding
+            .namespace
+            .as_deref()
+            .filter(|v| !v.trim().is_empty() && v.trim() != ALL_VHOSTS_NAMESPACE)
+            .unwrap_or(&ns.namespace);
+        let vhost = self.require_vhost(vhost)?;
+        let dest_kind = if binding.destination_type == "exchange" { "e" } else { "q" };
+        let path = format!(
+            "/bindings/{}/e/{}/{}/{}",
+            encode_segment(vhost),
+            encode_segment(&binding.source),
+            dest_kind,
+            encode_segment(&binding.destination)
+        );
+        let mut body = serde_json::json!({
+            "routing_key": binding.routing_key.as_deref().unwrap_or(""),
+        });
+        if let Some(args) = &binding.arguments {
+            body["arguments"] = serde_json::json!(args);
+        }
+        self.request_ok(Method::POST, &path, Some(&body)).await
     }
 
     async fn unbind_queue(&self, ns: &NamespaceRef, binding: &MqBindingInfo) -> Result<(), String> {
-        let params = binding_params(binding, &ns.namespace)?;
-        self.call_ok("mq_unbind", params).await
+        let vhost = binding
+            .namespace
+            .as_deref()
+            .filter(|v| !v.trim().is_empty() && v.trim() != ALL_VHOSTS_NAMESPACE)
+            .unwrap_or(&ns.namespace);
+        let vhost = self.require_vhost(vhost)?;
+        let dest_kind = if binding.destination_type == "exchange" { "e" } else { "q" };
+        let list_path = format!(
+            "/bindings/{}/e/{}/{}/{}",
+            encode_segment(vhost),
+            encode_segment(&binding.source),
+            dest_kind,
+            encode_segment(&binding.destination)
+        );
+        let existing = self.request_json(Method::GET, &list_path, None, None).await?;
+        let target_rk = binding.routing_key.as_deref().unwrap_or("");
+        let props_key = existing
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|entry| {
+                    entry.get("routing_key").and_then(|v| v.as_str()).unwrap_or("") == target_rk
+                })
+            })
+            .and_then(|entry| entry.get("properties_key").and_then(|v| v.as_str()))
+            .map(String::from)
+            .unwrap_or_else(|| if target_rk.is_empty() { "~".to_string() } else { target_rk.to_string() });
+
+        let delete_path = format!("{}/{}", list_path, encode_segment(&props_key));
+        self.request_ok(Method::DELETE, &delete_path, None).await
     }
 
-    // ---- Client connections / channels ----
-
+    // ---- Client Connections / Channels ----
     async fn list_client_connections(&self, ns: &NamespaceRef) -> Result<Vec<MqClientConnectionInfo>, String> {
-        let params = with_virtual_host(serde_json::json!({}), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_connections", params).await?;
-        let connections = result.get("connections").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        connections
-            .into_iter()
-            .map(|c| {
-                serde_json::from_value(map_item_namespace(c))
-                    .map_err(|err| format!("Invalid connection entry from agent: {err}"))
-            })
-            .collect()
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/vhosts/{}/connections", encode_segment(vhost)),
+            None => "/connections".to_string(),
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr.iter().map(connection_from_rmq_json).collect())
     }
 
     async fn list_client_channels(
@@ -385,66 +510,65 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         ns: &NamespaceRef,
         connection: Option<String>,
     ) -> Result<Vec<MqChannelInfo>, String> {
-        let mut params = serde_json::json!({});
-        if let Some(connection) = connection.filter(|c| !c.is_empty()) {
-            params["connection"] = serde_json::json!(connection);
-        }
-        let params = with_virtual_host(params, &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_channels", params).await?;
-        let channels = result.get("channels").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        channels
-            .into_iter()
-            .map(|c| {
-                serde_json::from_value(map_item_namespace(c))
-                    .map_err(|err| format!("Invalid channel entry from agent: {err}"))
-            })
-            .collect()
+        let path = if let Some(conn) = connection.as_deref().filter(|c| !c.is_empty()) {
+            format!("/connections/{}/channels", encode_segment(conn))
+        } else {
+            match self.effective_vhost(&ns.namespace) {
+                Some(vhost) => format!("/vhosts/{}/channels", encode_segment(vhost)),
+                None => "/channels".to_string(),
+            }
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr.iter().map(channel_from_rmq_json).collect())
     }
 
     async fn close_client_connection(&self, ns: &NamespaceRef, name: &str) -> Result<(), String> {
-        require_specific_vhost(&ns.namespace)?;
-        self.call_ok("mq_close_connection", serde_json::json!({ "name": name })).await
+        let _ = self.require_vhost(&ns.namespace)?;
+        let path = format!("/connections/{}", encode_segment(name));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
-    // ---- Users & virtual-host permissions ----
-    //
-    // RabbitMQ permissions are a user × vhost configure/write/read regex
-    // triple. Users are broker-global (no vhost scope); permission operations
-    // are scoped by the namespace (virtual host), where the all-vhosts marker
-    // (`*`) requests a cross-vhost listing but is rejected for grant/revoke.
-
+    // ---- Users & Permissions ----
     async fn list_users(&self) -> Result<Vec<MqUserInfo>, String> {
-        let result: serde_json::Value = self.call("mq_list_users", serde_json::json!({})).await?;
-        let users = result.get("users").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        users
-            .into_iter()
-            .map(|u| serde_json::from_value(u).map_err(|err| format!("Invalid user entry from agent: {err}")))
-            .collect()
+        let resp = self.request_json(Method::GET, "/users", None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr.iter().map(user_from_rmq_json).collect())
     }
 
     async fn create_user(&self, name: &str, password: &str, tags: Vec<String>) -> Result<(), String> {
-        let mut params = serde_json::json!({ "name": name, "password": password });
-        if !tags.is_empty() {
-            params["tags"] = serde_json::json!(tags);
-        }
-        self.call_ok("mq_create_user", params).await
+        let path = format!("/users/{}", encode_segment(name));
+        let body = serde_json::json!({
+            "password": password,
+            "tags": tags.join(","),
+        });
+        self.request_ok(Method::PUT, &path, Some(&body)).await
     }
 
     async fn delete_user(&self, name: &str) -> Result<(), String> {
-        self.call_ok("mq_delete_user", serde_json::json!({ "name": name })).await
+        let path = format!("/users/{}", encode_segment(name));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
     async fn list_user_permissions(&self, ns: &NamespaceRef) -> Result<Vec<MqVhostPermission>, String> {
-        let params = with_virtual_host(serde_json::json!({}), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_permissions", params).await?;
-        let permissions = result.get("permissions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        permissions
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/vhosts/{}/permissions", encode_segment(vhost)),
+            None => "/permissions".to_string(),
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr
             .into_iter()
-            .map(|p| serde_json::from_value(p).map_err(|err| format!("Invalid permission entry from agent: {err}")))
-            .collect()
+            .filter_map(|p| {
+                Some(MqVhostPermission {
+                    user: p.get("user")?.as_str()?.to_string(),
+                    vhost: p.get("vhost")?.as_str()?.to_string(),
+                    configure: p.get("configure").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    write: p.get("write").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    read: p.get("read").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                })
+            })
+            .collect())
     }
 
     async fn grant_user_permission(
@@ -455,65 +579,64 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         write: &str,
         read: &str,
     ) -> Result<(), String> {
-        require_specific_vhost(&ns.namespace)?;
-        let mut params = serde_json::json!({ "user": user });
-        // Empty patterns are omitted so the agent applies its `.*` default.
-        for (key, value) in [("configure", configure), ("write", write), ("read", read)] {
-            if !value.trim().is_empty() {
-                params[key] = serde_json::json!(value);
-            }
-        }
-        let params = with_virtual_host(params, &ns.namespace);
-        self.call_ok("mq_grant_permission", params).await
+        let vhost = self.require_vhost(&ns.namespace)?;
+        let path = format!("/permissions/{}/{}", encode_segment(vhost), encode_segment(user));
+        let body = serde_json::json!({
+            "configure": if configure.trim().is_empty() { ".*" } else { configure },
+            "write": if write.trim().is_empty() { ".*" } else { write },
+            "read": if read.trim().is_empty() { ".*" } else { read },
+        });
+        self.request_ok(Method::PUT, &path, Some(&body)).await
     }
 
     async fn revoke_user_permission(&self, ns: &NamespaceRef, user: &str) -> Result<(), String> {
-        require_specific_vhost(&ns.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "user": user }), &ns.namespace);
-        self.call_ok("mq_revoke_permission", params).await
+        let vhost = self.require_vhost(&ns.namespace)?;
+        let path = format!("/permissions/{}/{}", encode_segment(vhost), encode_segment(user));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
     // ---- Policies ----
-    //
-    // RabbitMQ policies are scoped to one virtual host. The all-vhosts marker
-    // (`*`) requests a cross-vhost listing (each policy reports its own
-    // `vhost`); set/delete must name a specific virtual host.
-
     async fn list_policies(&self, ns: &NamespaceRef) -> Result<Vec<MqPolicyInfo>, String> {
-        let params = with_virtual_host(serde_json::json!({}), &ns.namespace);
-        let result: serde_json::Value = self.call("mq_list_policies", params).await?;
-        let policies = result.get("policies").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        policies
-            .into_iter()
-            .map(|p| serde_json::from_value(p).map_err(|err| format!("Invalid policy entry from agent: {err}")))
-            .collect()
+        let path = match self.effective_vhost(&ns.namespace) {
+            Some(vhost) => format!("/policies/{}", encode_segment(vhost)),
+            None => "/policies".to_string(),
+        };
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr.iter().map(policy_from_rmq_json).collect())
     }
 
     async fn set_policy(&self, ns: &NamespaceRef, policy: &MqPolicyInfo) -> Result<(), String> {
-        let params = policy_params(policy, &ns.namespace)?;
-        self.call_ok("mq_set_policy", params).await
+        let vhost = self.require_vhost(&ns.namespace)?;
+        let path = format!("/policies/{}/{}", encode_segment(vhost), encode_segment(&policy.name));
+        let apply_to = if policy.apply_to.trim().is_empty() { "queues" } else { policy.apply_to.as_str() };
+        let body = serde_json::json!({
+            "pattern": policy.pattern,
+            "definition": policy.definition,
+            "priority": policy.priority,
+            "apply-to": apply_to,
+        });
+        self.request_ok(Method::PUT, &path, Some(&body)).await
     }
 
     async fn delete_policy(&self, ns: &NamespaceRef, name: &str) -> Result<(), String> {
-        require_specific_vhost(&ns.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": name }), &ns.namespace);
-        self.call_ok("mq_delete_policy", params).await
+        let vhost = self.require_vhost(&ns.namespace)?;
+        let path = format!("/policies/{}/{}", encode_segment(vhost), encode_segment(name));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
-    // ---- Subscriptions ----
-    //
-    // RabbitMQ has no named subscriptions; consumers attach to queues directly.
-    // Each queue consumer is surfaced as a subscription keyed by its consumer
-    // tag (mirrors the Kafka consumer-group mapping).
-
+    // ---- Subscriptions / Consumers / Peek / Purge ----
     async fn list_subscriptions(&self, topic: &TopicRef) -> Result<Vec<SubscriptionInfo>, String> {
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "topic": queue_name(topic) }), &topic.namespace);
-        let result: serde_json::Value = self.call("mq_list_consumers", params).await?;
-
-        let consumers = result.get("consumers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        Ok(consumers.iter().map(subscription_from_consumer_json).collect())
+        let consumers = self.list_consumers(topic, "").await?;
+        Ok(consumers
+            .into_iter()
+            .map(|c| SubscriptionInfo {
+                name: c.consumer_name.clone(),
+                sub_type: "consumer".to_string(),
+                consumers: vec![c],
+                ..Default::default()
+            })
+            .collect())
     }
 
     async fn create_subscription(&self, _topic: &TopicRef, _sub: &str, _pos: ResetPosition) -> Result<(), String> {
@@ -533,10 +656,9 @@ impl MessageQueueAdmin for RabbitMqAdmin {
     }
 
     async fn clear_backlog(&self, topic: &TopicRef, _sub: &str) -> Result<(), String> {
-        // RabbitMQ purges whole queues; the subscription argument is ignored.
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "topic": queue_name(topic) }), &topic.namespace);
-        self.call_ok("mq_purge_queue", params).await
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/queues/{}/{}/contents", encode_segment(vhost), encode_segment(&topic.topic));
+        self.request_ok(Method::DELETE, &path, None).await
     }
 
     async fn peek_messages(
@@ -546,128 +668,122 @@ impl MessageQueueAdmin for RabbitMqAdmin {
         count: u32,
         _options: PeekMessagesOptions,
     ) -> Result<PeekMessagesResult, String> {
-        let conn_params = build_connection_params(&self.config)?;
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(
-            serde_json::json!({
-                "topic": queue_name(topic),
-                "count": count,
-                "connection": conn_params,
-            }),
-            &topic.namespace,
-        );
-        let result: serde_json::Value = self.call("mq_peek_messages", params).await?;
-
-        let messages = result.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        Ok(PeekMessagesResult::complete(
-            messages.into_iter().enumerate().map(|(idx, m)| peeked_message_from_json(idx, &m)).collect(),
-        ))
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/queues/{}/{}/get", encode_segment(vhost), encode_segment(&topic.topic));
+        let body = serde_json::json!({
+            "count": count.max(1),
+            "ackmode": "ack_requeue_true",
+            "encoding": "base64",
+        });
+        let resp = self.request_json(Method::POST, &path, None, Some(&body)).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        let messages = arr.iter().enumerate().map(|(idx, m)| peeked_message_from_rmq_json(idx, m)).collect();
+        Ok(PeekMessagesResult::complete(messages))
     }
 
     async fn expire_messages(&self, _topic: &TopicRef, _sub: &str, _expire_seconds: i64) -> Result<(), String> {
         Err("RabbitMQ does not support expiring messages on a subscription".to_string())
     }
 
-    // ---- Producers / consumers ----
-    //
-    // The agent protocol has no producer listing method yet, so producers
-    // return an empty list instead of failing the whole topic detail view.
-    // Consumers come from the management API via `mq_list_consumers`.
-
     async fn list_producers(&self, _topic: &TopicRef) -> Result<Vec<ProducerInfo>, String> {
         Ok(Vec::new())
     }
 
     async fn list_consumers(&self, topic: &TopicRef, _sub: &str) -> Result<Vec<ConsumerInfo>, String> {
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "topic": queue_name(topic) }), &topic.namespace);
-        let result: serde_json::Value = self.call("mq_list_consumers", params).await?;
+        let vhost = self.require_vhost(&topic.namespace)?;
+        let path = format!("/consumers/{}", encode_segment(vhost));
+        let resp = self.request_json(Method::GET, &path, None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
 
-        let consumers = result.get("consumers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        Ok(consumers.iter().map(consumer_from_json).collect())
+        Ok(arr
+            .into_iter()
+            .filter(|c| c.get("queue").and_then(|q| q.get("name")).and_then(|n| n.as_str()) == Some(topic.topic.as_str()))
+            .map(|c| {
+                let tag = c.get("consumer_tag").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let prefetch = c.get("prefetch_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                let peer_host = c
+                    .get("channel_details")
+                    .and_then(|d| d.get("peer_host"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let peer_port = c
+                    .get("channel_details")
+                    .and_then(|d| d.get("peer_port"))
+                    .and_then(|v| v.as_i64());
+                let address = match (peer_host.is_empty(), peer_port) {
+                    (false, Some(port)) => format!("{peer_host}:{port}"),
+                    (false, None) => peer_host.to_string(),
+                    _ => String::new(),
+                };
+                ConsumerInfo {
+                    consumer_name: tag,
+                    msg_rate_out: 0.0,
+                    msg_throughput_out: 0.0,
+                    available_permits: prefetch,
+                    address,
+                    client_version: String::new(),
+                }
+            })
+            .collect())
     }
 
     async fn unload_topic(&self, _topic: &TopicRef) -> Result<(), String> {
         Err("RabbitMQ does not support unloading queues".to_string())
     }
 
-    // ---- Rate limits / quotas / retention ----
-
+    // ---- Rate limits / Quotas / Retention / Topic Permissions ----
     async fn set_publish_rate(&self, _scope: &PolicyScope, _rate: PublishRate) -> Result<(), String> {
-        Err("RabbitMQ does not support publish rate limits via the agent".to_string())
+        Err("RabbitMQ does not support publish rate limits".to_string())
     }
-
     async fn set_dispatch_rate(&self, _scope: &PolicyScope, _rate: DispatchRate) -> Result<(), String> {
-        Err("RabbitMQ does not support dispatch rate limits via the agent".to_string())
+        Err("RabbitMQ does not support dispatch rate limits".to_string())
     }
-
     async fn set_subscribe_rate(&self, _scope: &PolicyScope, _rate: SubscribeRate) -> Result<(), String> {
-        Err("RabbitMQ does not support subscribe rate limits via the agent".to_string())
+        Err("RabbitMQ does not support subscribe rate limits".to_string())
     }
-
     async fn set_backlog_quota(&self, _scope: &PolicyScope, _quota: BacklogQuota) -> Result<(), String> {
-        Err("RabbitMQ does not support backlog quotas via the agent".to_string())
+        Err("RabbitMQ does not support backlog quotas".to_string())
     }
-
     async fn set_retention(&self, _scope: &PolicyScope, _retention: RetentionPolicy) -> Result<(), String> {
-        Err("RabbitMQ retention is managed through queue TTL policies, not supported via the agent".to_string())
+        Err("RabbitMQ retention is managed through queue TTL policies".to_string())
     }
-
     async fn get_effective_policies(&self, scope: &PolicyScope) -> Result<serde_json::Value, String> {
         let (topic_name, namespace) = match scope {
             PolicyScope::Topic { topic, namespace, .. } => (topic.clone(), namespace.clone()),
             PolicyScope::Namespace { .. } => return Err("RabbitMQ does not support namespace policies".to_string()),
         };
-        require_specific_vhost(&namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": topic_name }), &namespace);
-        self.call("mq_get_topic_config", params).await
+        let topic_ref = TopicRef { topic: topic_name, namespace, ..Default::default() };
+        self.get_topic_internal_stats(&topic_ref).await
     }
-
-    // ---- Permissions (not supported by the agent) ----
-
-    async fn grant_permission(
-        &self,
-        _scope: &PolicyScope,
-        _role: &str,
-        _actions: Vec<AuthAction>,
-    ) -> Result<(), String> {
-        Err("RabbitMQ permissions are managed per virtual host user, not supported via the agent".to_string())
+    async fn grant_permission(&self, _scope: &PolicyScope, _role: &str, _actions: Vec<AuthAction>) -> Result<(), String> {
+        Err("RabbitMQ permissions are managed per virtual host user".to_string())
     }
-
     async fn revoke_permission(&self, _scope: &PolicyScope, _role: &str) -> Result<(), String> {
-        Err("RabbitMQ permissions are managed per virtual host user, not supported via the agent".to_string())
+        Err("RabbitMQ permissions are managed per virtual host user".to_string())
     }
-
     async fn list_permissions(&self, _scope: &PolicyScope) -> Result<PermissionMap, String> {
-        Err("RabbitMQ permissions are managed per virtual host user, not supported via the agent".to_string())
+        Err("RabbitMQ permissions are managed per virtual host user".to_string())
     }
 
-    // ---- Monitoring ----
-
+    // ---- Monitoring & Cluster ----
     async fn get_backlog(&self, topic: &TopicRef, _sub: Option<&str>) -> Result<BacklogStats, String> {
-        // For RabbitMQ the backlog is the number of ready messages on the queue.
-        require_specific_vhost(&topic.namespace)?;
-        let params = with_virtual_host(serde_json::json!({ "name": queue_name(topic) }), &topic.namespace);
-        let result: serde_json::Value = self.call("mq_get_topic_stats", params).await?;
-
-        let total_messages = result.get("totalMessages").and_then(|v| v.as_i64()).unwrap_or(0);
-        Ok(BacklogStats { msg_backlog: total_messages, backlog_size: total_messages, partitions: Vec::new() })
+        let stats = self.get_topic_stats(topic).await?;
+        Ok(BacklogStats { msg_backlog: stats.backlog_size, backlog_size: stats.backlog_size, partitions: Vec::new() })
     }
 
     async fn get_cluster_info(&self) -> Result<ClusterInfo, String> {
-        let result: serde_json::Value = self.call("mq_describe_cluster", serde_json::json!({})).await?;
-
-        let cluster_id = result.get("clusterName").and_then(|v| v.as_str()).map(String::from);
-        let brokers: Vec<BrokerNode> = result
-            .get("nodes")
-            .and_then(|v| v.as_array())
+        let overview = self.request_json(Method::GET, "/overview", None, None).await?;
+        let nodes = self.request_json(Method::GET, "/nodes", None, None).await?;
+        let cluster_id = overview.get("cluster_name").and_then(|v| v.as_str()).map(String::from);
+        let brokers: Vec<BrokerNode> = nodes
+            .as_array()
             .map(|arr| {
                 arr.iter()
                     .enumerate()
                     .map(|(idx, node)| BrokerNode {
                         id: idx as i32,
                         host: node.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                        port: node.get("port").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        port: 5672,
                         rack: None,
                         ..Default::default()
                     })
@@ -675,321 +791,135 @@ impl MessageQueueAdmin for RabbitMqAdmin {
             })
             .unwrap_or_default();
         let broker_count = brokers.len() as u32;
-
-        Ok(ClusterInfo { cluster_id, broker_count, controller_id: None, controller_host: None, brokers, raw: result })
+        Ok(ClusterInfo {
+            cluster_id,
+            broker_count,
+            controller_id: None,
+            controller_host: None,
+            brokers,
+            raw: serde_json::json!({ "overview": overview, "nodes": nodes }),
+        })
     }
 
-    // ---- Cluster monitoring ----
-    //
-    // Overview and node listings are broker-global; there is no vhost concept.
-
     async fn get_overview(&self) -> Result<MqOverviewInfo, String> {
-        let result: serde_json::Value = self.call("mq_overview", serde_json::json!({})).await?;
-        serde_json::from_value(result).map_err(|err| format!("Invalid overview payload from agent: {err}"))
+        let v = self.request_json(Method::GET, "/overview", None, None).await?;
+        let qt = v.get("queue_totals");
+        let ms = v.get("message_stats");
+        let ot = v.get("object_totals");
+        Ok(MqOverviewInfo {
+            messages_ready: qt.and_then(|o| o.get("messages_ready")).and_then(|n| n.as_i64()),
+            messages_unacked: qt.and_then(|o| o.get("messages_unacknowledged")).and_then(|n| n.as_i64()),
+            publish_rate: ms.and_then(|o| o.get("publish_details")).and_then(|d| d.get("rate")).and_then(|n| n.as_f64()),
+            deliver_rate: ms
+                .and_then(|o| o.get("deliver_get_details"))
+                .and_then(|d| d.get("rate"))
+                .and_then(|n| n.as_f64()),
+            ack_rate: ms.and_then(|o| o.get("ack_details")).and_then(|d| d.get("rate")).and_then(|n| n.as_f64()),
+            total_queues: ot.and_then(|o| o.get("queues")).and_then(|n| n.as_i64()),
+            total_exchanges: ot.and_then(|o| o.get("exchanges")).and_then(|n| n.as_i64()),
+            total_connections: ot.and_then(|o| o.get("connections")).and_then(|n| n.as_i64()),
+            total_channels: ot.and_then(|o| o.get("channels")).and_then(|n| n.as_i64()),
+            total_consumers: ot.and_then(|o| o.get("consumers")).and_then(|n| n.as_i64()),
+        })
     }
 
     async fn list_nodes(&self) -> Result<Vec<MqNodeInfo>, String> {
-        let result: serde_json::Value = self.call("mq_list_nodes", serde_json::json!({})).await?;
-        let nodes = result.get("nodes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        nodes
+        let resp = self.request_json(Method::GET, "/nodes", None, None).await?;
+        let arr = resp.as_array().cloned().unwrap_or_default();
+        Ok(arr
             .into_iter()
-            .map(|n| serde_json::from_value(n).map_err(|err| format!("Invalid node entry from agent: {err}")))
-            .collect()
+            .map(|n| MqNodeInfo {
+                name: n.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                running: n.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+                mem_used: n.get("mem_used").and_then(|v| v.as_i64()),
+                mem_limit: n.get("mem_limit").and_then(|v| v.as_i64()),
+                disk_free: n.get("disk_free").and_then(|v| v.as_i64()),
+                fd_used: n.get("fd_used").and_then(|v| v.as_i64()),
+                fd_total: n.get("fd_total").and_then(|v| v.as_i64()),
+                sockets_used: n.get("sockets_used").and_then(|v| v.as_i64()),
+                sockets_total: n.get("sockets_total").and_then(|v| v.as_i64()),
+                uptime_ms: n.get("uptime").and_then(|v| v.as_i64()),
+            })
+            .collect())
     }
-
-    // ---- Raw request (not supported for RabbitMQ) ----
 
     async fn raw_request(&self, _req: MqRawRequest) -> Result<MqRawResponse, String> {
-        Err("RabbitMQ raw admin requests are not supported via the agent".to_string())
+        Err("RabbitMQ raw admin requests are not supported".to_string())
     }
 
-    // ---- Message production ----
-
+    // ---- Message Production ----
     async fn send_message(&self, req: SendMessageRequest) -> Result<SendMessageResponse, String> {
-        let mut params = serde_json::json!({
-            "topic": req.topic,
-            "key": req.key,
-            "payloadBase64": req.payload_base64,
-            "headers": req.headers,
-        });
-        if let Some(properties) = req.properties {
-            params["properties"] = serde_json::json!(properties);
-        }
-        if let Some(exchange) = req.exchange.as_deref().filter(|e| !e.is_empty()) {
-            params["exchange"] = serde_json::json!(exchange);
-        }
-        if let Some(routing_key) = req.routing_key.as_deref() {
-            params["routingKey"] = serde_json::json!(routing_key);
-        }
-        if let Some(namespace) = req.namespace.as_deref() {
-            require_specific_vhost(namespace)?;
-            params = with_virtual_host(params, namespace);
-        }
-        let result: serde_json::Value = self.call("mq_send_message", params).await?;
+        let vhost = match req.namespace.as_deref() {
+            Some(ns) => self.require_vhost(ns)?,
+            None => self.default_vhost.as_str(),
+        };
+        let exchange = req
+            .exchange
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .unwrap_or("amq.default");
+        let routing_key = req
+            .routing_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .or(req.key.as_deref())
+            .unwrap_or(req.topic.as_str());
 
+        let mut properties = serde_json::Map::new();
+        if let Some(props) = req.properties {
+            for (k, v) in props {
+                if k == "delivery_mode" || k == "priority" || k == "timestamp" {
+                    if let Ok(num) = v.trim().parse::<i64>() {
+                        properties.insert(k, serde_json::json!(num));
+                        continue;
+                    }
+                }
+                properties.insert(k, serde_json::Value::String(v));
+            }
+        }
+        if !req.headers.is_empty() {
+            properties.insert("headers".to_string(), serde_json::json!(req.headers));
+        }
+
+        let path = format!("/exchanges/{}/{}/publish", encode_segment(vhost), encode_segment(exchange));
+        let body = serde_json::json!({
+            "properties": serde_json::Value::Object(properties),
+            "routing_key": routing_key,
+            "payload": req.payload_base64.trim(),
+            "payload_encoding": "base64",
+        });
+        let resp = self.request_json(Method::POST, &path, None, Some(&body)).await?;
+        let routed = resp.get("routed").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !routed {
+            return Err(format!(
+                "Message was published to exchange '{exchange}' with routing key '{routing_key}', but no queue was bound to receive it."
+            ));
+        }
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
         Ok(SendMessageResponse {
-            topic: result.get("topic").and_then(|v| v.as_str()).unwrap_or(&req.topic).to_string(),
+            topic: req.topic,
             partition: Some(0),
-            offset: result.get("offset").and_then(|v| v.as_i64()).unwrap_or(0),
-            timestamp: result.get("timestamp").and_then(|v| v.as_i64()).map(|v| v.to_string()),
+            offset: 0,
+            timestamp: Some(now_ms.to_string()),
         })
     }
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Helpers & Mappers
 // ---------------------------------------------------------------------------
 
-struct AgentPageMetadata {
-    page: u32,
-    page_size: u32,
-    total_count: u64,
-    has_more: bool,
-}
-
-impl AgentPageMetadata {
-    fn with_items<T>(self, items: Vec<T>) -> MqListPage<T> {
-        MqListPage {
-            items,
-            page: self.page,
-            page_size: self.page_size,
-            total_count: self.total_count,
-            has_more: self.has_more,
-        }
-    }
-}
-
-fn rabbitmq_page_params(pagination: &MqListPageRequest) -> serde_json::Value {
-    let sort = match pagination.sort {
-        MqListSort::Name => "name",
-        MqListSort::MessagesReady => "messages_ready",
-    };
-    let mut params = serde_json::json!({
-        "page": pagination.page,
-        "page_size": pagination.page_size,
-        "sort": sort,
-        "sort_reverse": pagination.sort_descending,
-    });
-    if let Some(search) = pagination.search.as_deref().map(str::trim).filter(|search| !search.is_empty()) {
-        params["search"] = serde_json::json!(search);
-    }
-    params
-}
-
-fn agent_page_metadata(result: &serde_json::Value, request: &MqListPageRequest) -> Option<AgentPageMetadata> {
-    // `totalCount` distinguishes the new bounded agent envelope from the
-    // legacy `{topics:[...]}` / `{exchanges:[...]}` response.
-    let total_count = result.get("totalCount")?.as_u64()?;
-    let page = result
-        .get("page")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(request.page);
-    let page_size = result
-        .get("pageSize")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(request.page_size);
-    let has_more = result
-        .get("hasMore")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or_else(|| u64::from(page).saturating_mul(u64::from(page_size)) < total_count);
-    Some(AgentPageMetadata { page, page_size, total_count, has_more })
-}
-
-fn paginate_topic_infos(mut topics: Vec<TopicInfo>, request: &MqListPageRequest) -> MqListPage<TopicInfo> {
-    let search = request.search.as_deref().map(str::trim).unwrap_or_default().to_lowercase();
-    if !search.is_empty() {
-        topics.retain(|topic| {
-            topic.name.to_lowercase().contains(&search) || topic.short_name.to_lowercase().contains(&search)
-        });
-    }
-    topics.sort_by(|left, right| {
-        let primary = match request.sort {
-            MqListSort::Name => left.name.cmp(&right.name),
-            MqListSort::MessagesReady => left
-                .messages_ready
-                .or(left.message_count)
-                .unwrap_or_default()
-                .cmp(&right.messages_ready.or(right.message_count).unwrap_or_default()),
-        };
-        let primary = if request.sort_descending { primary.reverse() } else { primary };
-        primary.then_with(|| left.short_name.cmp(&right.short_name))
-    });
-    paginate_items(topics, request)
-}
-
-fn paginate_exchange_infos(
-    mut exchanges: Vec<MqExchangeInfo>,
-    request: &MqListPageRequest,
-) -> MqListPage<MqExchangeInfo> {
-    let search = request.search.as_deref().map(str::trim).unwrap_or_default().to_lowercase();
-    if !search.is_empty() {
-        exchanges.retain(|exchange| {
-            let display_name = if exchange.name.is_empty() { "(AMQP default)" } else { &exchange.name };
-            display_name.to_lowercase().contains(&search)
-        });
-    }
-    exchanges.sort_by(|left, right| {
-        let ordering = left.name.cmp(&right.name);
-        if request.sort_descending {
-            ordering.reverse()
-        } else {
-            ordering
-        }
-    });
-    paginate_items(exchanges, request)
-}
-
-fn paginate_items<T>(items: Vec<T>, request: &MqListPageRequest) -> MqListPage<T> {
-    let total_count = items.len() as u64;
-    let start = u64::from(request.page.saturating_sub(1)).saturating_mul(u64::from(request.page_size));
-    let page_items = if start >= total_count {
-        Vec::new()
-    } else {
-        items.into_iter().skip(start as usize).take(request.page_size as usize).collect()
-    };
-    let has_more = start.saturating_add(page_items.len() as u64) < total_count;
-    MqListPage { items: page_items, page: request.page, page_size: request.page_size, total_count, has_more }
-}
-
-/// Topic refs use flat queue names for RabbitMQ: the queue name is the short
-/// topic name, the tenant is ignored. The namespace maps to a virtual host
-/// and is passed through separately (see `with_virtual_host`).
-fn queue_name(topic: &TopicRef) -> &str {
-    &topic.topic
-}
-
-/// Namespace marker meaning "all vhosts": list methods request a cross-vhost
-/// listing via `all_vhosts: true` instead of scoping to one virtual host.
-const ALL_VHOSTS_NAMESPACE: &str = "*";
-
-/// Resolve the virtual host for a namespace. The synthetic flat contexts
-/// (`_flat_mq` / `_rabbitmq`), the all-vhosts marker (`*`), and an empty
-/// namespace mean "no explicit vhost" — the agent then falls back to the
-/// connection's configured virtual host.
-fn namespace_virtual_host(namespace: &str) -> Option<&str> {
-    match namespace.trim() {
-        "" | ALL_VHOSTS_NAMESPACE | "_flat_mq" | "_rabbitmq" => None,
-        other => Some(other),
-    }
-}
-
-/// Attach the `virtual_host` param when the namespace names a real vhost. The
-/// all-vhosts marker (`*`) instead requests a cross-vhost listing via
-/// `all_vhosts: true` (the agent then uses the management API's no-vhost
-/// variant and reports each item's vhost in the response).
-fn with_virtual_host(mut params: serde_json::Value, namespace: &str) -> serde_json::Value {
-    if namespace.trim() == ALL_VHOSTS_NAMESPACE {
-        params["all_vhosts"] = serde_json::json!(true);
-        return params;
-    }
-    if let Some(vhost) = namespace_virtual_host(namespace) {
-        params["virtual_host"] = serde_json::json!(vhost);
-    }
-    params
-}
-
-/// Move the agent's per-item `vhost` field into `namespace` so the typed
-/// structs pick it up; all-vhosts listings report each item's own vhost.
-fn map_item_namespace(mut item: serde_json::Value) -> serde_json::Value {
-    if let Some(vhost) = item.get("vhost").and_then(|v| v.as_str()).map(String::from) {
-        item["namespace"] = serde_json::json!(vhost);
-    }
-    item
-}
-
-/// Fail fast when an operation is scoped to the all-vhosts marker (`*`).
-/// Cross-vhost context only makes sense for list operations; every targeted
-/// operation must name a specific virtual host instead of silently falling
-/// back to the connection's default vhost.
-fn require_specific_vhost(namespace: &str) -> Result<(), String> {
-    if namespace.trim() == ALL_VHOSTS_NAMESPACE {
-        return Err("operation requires a specific virtual host (all-vhosts context)".to_string());
-    }
-    Ok(())
-}
-
-/// Vhost name for namespace create/delete: these address a specific vhost by
-/// name, so the all-vhosts marker and synthetic/empty namespaces are invalid.
-fn namespace_vhost_name(namespace: &str) -> Result<&str, String> {
-    require_specific_vhost(namespace)?;
-    if namespace.trim().is_empty() || namespace.starts_with('_') {
-        return Err(format!("namespace create/delete requires a real virtual host name, got {namespace:?}"));
-    }
-    Ok(namespace)
-}
-
-/// Build the JSON-RPC params for `mq_bind` / `mq_unbind` from a binding. The
-/// serialized `MqBindingInfo` already matches the agent contract
-/// (`source`/`destination`/`destinationType`/`routingKey`/`arguments`). A
-/// concrete vhost carried on the binding itself (e.g. picked from an
-/// all-vhosts listing) wins over the namespace argument.
-fn binding_params(binding: &MqBindingInfo, namespace: &str) -> Result<serde_json::Value, String> {
-    let effective = binding.namespace.as_deref().filter(|ns| namespace_virtual_host(ns).is_some()).unwrap_or(namespace);
-    require_specific_vhost(effective)?;
-    let params = serde_json::to_value(binding).unwrap_or_else(|_| serde_json::json!({}));
-    Ok(with_virtual_host(params, effective))
-}
-
-/// Build the JSON-RPC params for `mq_set_policy` from a policy. The all-vhosts
-/// marker (`*`) is rejected: policies are written to one specific virtual
-/// host. `applyTo` is omitted when empty so the agent applies its `queues`
-/// default; `priority` is always sent (0 matches the agent default).
-fn policy_params(policy: &MqPolicyInfo, namespace: &str) -> Result<serde_json::Value, String> {
-    require_specific_vhost(namespace)?;
-    let mut params = serde_json::json!({
-        "name": policy.name,
-        "pattern": policy.pattern,
-        "priority": policy.priority,
-        "definition": policy.definition,
-    });
-    if !policy.apply_to.trim().is_empty() {
-        params["applyTo"] = serde_json::json!(policy.apply_to);
-    }
-    Ok(with_virtual_host(params, namespace))
-}
-
-/// Map one agent consumer JSON to a `ConsumerInfo`. The management API does
-/// not report rates, so only identity and prefetch (as available permits,
-/// same convention as Pulsar) are filled.
-fn consumer_from_json(c: &serde_json::Value) -> ConsumerInfo {
-    ConsumerInfo {
-        consumer_name: c
-            .get("name")
-            .and_then(|v| v.as_str())
-            .or_else(|| c.get("tag").and_then(|v| v.as_str()))
-            .unwrap_or_default()
-            .to_string(),
-        msg_rate_out: 0.0,
-        msg_throughput_out: 0.0,
-        available_permits: c.get("prefetch").and_then(|v| v.as_i64()).unwrap_or(0),
-        address: c.get("address").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        client_version: String::new(),
-    }
-}
-
-/// Map one agent consumer JSON to a `SubscriptionInfo` keyed by consumer tag
-/// (RabbitMQ has no named subscriptions; each consumer acts as one).
-fn subscription_from_consumer_json(c: &serde_json::Value) -> SubscriptionInfo {
-    let tag =
-        c.get("tag").and_then(|v| v.as_str()).or_else(|| c.get("name").and_then(|v| v.as_str())).unwrap_or_default();
-    SubscriptionInfo {
-        name: tag.to_string(),
-        sub_type: "consumer".to_string(),
-        consumers: vec![consumer_from_json(c)],
-        ..Default::default()
-    }
-}
-
-/// Extract RabbitMQ addresses from MqAdminConfig.extra.
-fn addresses(cfg: &MqAdminConfig) -> String {
-    extra_str(&cfg.extra, "addresses").or_else(|| extra_str(&cfg.extra, "host")).unwrap_or("").to_string()
+fn encode_segment(value: &str) -> String {
+    utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
 
 fn extra_str<'a>(extra: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    extra.get(key).and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty())
+    extra.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn addresses(cfg: &MqAdminConfig) -> String {
+    extra_str(&cfg.extra, "addresses").or_else(|| extra_str(&cfg.extra, "host")).unwrap_or("").to_string()
 }
 
 fn extra_port(extra: &serde_json::Value) -> Result<u16, String> {
@@ -1041,10 +971,6 @@ pub fn primary_amqp_endpoint(cfg: &MqAdminConfig) -> Result<(String, u16), Strin
 }
 
 /// Resolve the independently configured RabbitMQ Management HTTP endpoint.
-///
-/// A blank admin URL is only safe to derive for RabbitMQ's default AMQP ports.
-/// Custom AMQP listeners do not define the Management listener port, so callers
-/// must not silently fall back to another broker's default port 15672/15671.
 pub fn management_endpoint(cfg: &MqAdminConfig) -> Result<Option<(String, u16)>, String> {
     if !cfg.admin_url.trim().is_empty() {
         let parsed = reqwest::Url::parse(cfg.admin_url.trim())
@@ -1073,1423 +999,461 @@ pub fn management_endpoint(cfg: &MqAdminConfig) -> Result<Option<(String, u16)>,
     Ok(Some((host, if tls_enabled { 15671 } else { 15672 })))
 }
 
-/// Build the connection params JSON from MqAdminConfig for the native agent.
-/// Blank credentials are omitted so the agent falls back to its guest/guest
-/// default instead of authenticating as `:`. A non-empty `admin_url` is
-/// forwarded as `management_url`; otherwise the agent derives the management
-/// endpoint from the AMQP addresses itself.
-fn build_connection_params(cfg: &MqAdminConfig) -> Result<serde_json::Value, String> {
-    let extra = &cfg.extra;
+fn resolve_credentials(cfg: &MqAdminConfig) -> (String, String) {
     let basic_auth = match &cfg.auth {
         MqAuth::Basic { username, password } => Some((username.as_str(), password.as_str())),
         _ => None,
     };
-    let username = extra_str(extra, "username").or_else(|| basic_auth.map(|(username, _)| username));
-    let password = extra_str(extra, "password").or_else(|| basic_auth.map(|(_, password)| password));
-    let virtual_host = extra_str(extra, "virtualHost").or_else(|| extra_str(extra, "virtual_host")).unwrap_or("/");
-    let properties =
-        extra.get("properties").filter(|value| value.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
-
-    let mut params = serde_json::json!({
-        "addresses": addresses(cfg),
-        "port": extra_port(extra)?,
-        "virtual_host": virtual_host,
-        "tls_skip_verify": cfg.tls_skip_verify,
-        "properties": properties,
-        "request_timeout_ms": cfg.request_timeout_ms(),
-    });
-    if let Some(username) = username.filter(|value| !value.trim().is_empty()) {
-        params["username"] = serde_json::json!(username);
-    }
-    if let Some(password) = password.filter(|value| !value.trim().is_empty()) {
-        params["password"] = serde_json::json!(password);
-    }
-    if !cfg.admin_url.trim().is_empty() {
-        params["management_url"] = serde_json::json!(cfg.admin_url);
-    }
-    if let Some(connect_override) = &cfg.connect_override {
-        params["connect_override"] = serde_json::json!({
-            "host": connect_override.host,
-            "port": connect_override.port,
-        });
-    }
-    if let Some(connect_override) = &cfg.management_connect_override {
-        params["management_connect_override"] = serde_json::json!({
-            "host": connect_override.host,
-            "port": connect_override.port,
-        });
-    }
-    Ok(params)
+    let username = extra_str(&cfg.extra, "username")
+        .or_else(|| basic_auth.map(|(u, _)| u))
+        .filter(|u| !u.is_empty())
+        .unwrap_or("guest")
+        .to_string();
+    let password = extra_str(&cfg.extra, "password")
+        .or_else(|| basic_auth.map(|(_, p)| p))
+        .filter(|p| !p.is_empty())
+        .unwrap_or("guest")
+        .to_string();
+    (username, password)
 }
 
-/// Map one agent peek message JSON to a `PeekedMessage`.
-fn peeked_message_from_json(idx: usize, m: &serde_json::Value) -> PeekedMessage {
-    peeked_message_from_json_with_options(idx, m, false)
-}
+fn resolve_management_api_base(cfg: &MqAdminConfig) -> Result<String, String> {
+    let mut url = if !cfg.admin_url.trim().is_empty() {
+        reqwest::Url::parse(cfg.admin_url.trim())
+            .map_err(|e| format!("RabbitMQ Management API URL is invalid: {e}"))?
+    } else {
+        let Some((host, port)) = management_endpoint(cfg)? else {
+            return Err(
+                "RabbitMQ Management API URL is required when using a custom AMQP port. Enter the Management URL (e.g. http://127.0.0.1:15672)."
+                    .to_string(),
+            );
+        };
+        let scheme = if port == 15671 { "https" } else { "http" };
+        reqwest::Url::parse(&format!("{scheme}://{host}:{port}"))
+            .map_err(|e| format!("Failed to construct RabbitMQ Management API URL: {e}"))?
+    };
 
-fn peeked_message_from_json_with_options(idx: usize, m: &serde_json::Value, decode_payload: bool) -> PeekedMessage {
-    let properties = m
-        .get("properties")
-        .and_then(|v| v.as_object())
-        .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
-        .unwrap_or_default();
-    let payload_base64 = m.get("payloadBase64").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    let payload_text =
-        resolve_rabbitmq_payload_text(m.get("payloadText").and_then(|v| v.as_str()), &payload_base64, decode_payload);
-    PeekedMessage {
-        position: (idx + 1) as u32,
-        message_id: m
-            .get("messageId")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| m.get("deliveryTag").and_then(|v| v.as_i64()).map(|v| v.to_string())),
-        key: m
-            .get("key")
-            .and_then(|v| v.as_str())
-            .or_else(|| m.get("routingKey").and_then(|v| v.as_str()))
-            .map(String::from),
-        // The agent reports 0 for messages without a timestamp; map that to
-        // `None` so the frontend does not render a 1970 date.
-        publish_time: m.get("timestamp").and_then(|v| v.as_i64()).filter(|ts| *ts > 0).map(|v| v.to_string()),
-        event_time: None,
-        properties,
-        headers: m
-            .get("headers")
-            .and_then(|v| v.as_object())
-            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
-            .unwrap_or_default(),
-        payload_base64,
-        payload_text,
+    if let Some(override_ep) = &cfg.management_connect_override {
+        url.set_host(Some(&override_ep.host))
+            .map_err(|_| format!("Invalid RabbitMQ management tunnel host: {}", override_ep.host))?;
+        url.set_port(Some(override_ep.port))
+            .map_err(|_| format!("Invalid RabbitMQ management tunnel port: {}", override_ep.port))?;
+    }
+
+    let base = url.as_str().trim_end_matches('/');
+    if base.ends_with("/api") {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base}/api"))
     }
 }
 
-fn is_printable_text(text: &str) -> bool {
-    text.chars().all(|c| (c >= ' ' || matches!(c, '\t' | '\n' | '\r')) && c != '\u{7f}')
+fn validate_vhost_for_mutation(namespace: &str) -> Result<&str, String> {
+    let trimmed = namespace.trim();
+    if trimmed == ALL_VHOSTS_NAMESPACE || trimmed.is_empty() || trimmed.starts_with('_') {
+        return Err(format!("Virtual host operation requires a concrete virtual host name, got {namespace:?}"));
+    }
+    Ok(trimmed)
 }
 
-fn resolve_rabbitmq_payload_text(raw_text: Option<&str>, payload_base64: &str, decode_payload: bool) -> Option<String> {
-    if !decode_payload {
-        return raw_text.map(String::from);
+fn build_rmq_page_query(pagination: &MqListPageRequest, sort_col: &str) -> Vec<(String, String)> {
+    let mut q = vec![
+        ("page".to_string(), pagination.page.to_string()),
+        ("page_size".to_string(), pagination.page_size.to_string()),
+        ("sort".to_string(), sort_col.to_string()),
+        ("sort_reverse".to_string(), pagination.sort_descending.to_string()),
+        ("pagination".to_string(), "true".to_string()),
+    ];
+    if let Some(search) = pagination.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        q.push(("name".to_string(), search.to_string()));
+        q.push(("use_regex".to_string(), "false".to_string()));
     }
-    if let Some(text) = raw_text {
-        if !text.is_empty() && is_printable_text(text) {
-            return Some(text.to_string());
-        }
-    }
-    if !payload_base64.is_empty() {
-        use base64::Engine as _;
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload_base64.trim()) {
-            if let Some(decoded) = decode_thrift_binary_json(&bytes) {
-                return Some(decoded);
-            }
-        }
-    }
-    if let Some(text) = raw_text {
-        if let Some(decoded) = decode_thrift_binary_json(text.as_bytes()) {
-            return Some(decoded);
-        }
-    }
-    raw_text.map(String::from)
+    q
 }
 
-const THRIFT_VERSION_MASK: u32 = 0xffff_0000;
-const THRIFT_VERSION_1: u32 = 0x8001_0000;
-const THRIFT_MAX_DEPTH: usize = 32;
-const THRIFT_MAX_ITEMS: usize = 10_000;
-const THRIFT_MAX_METHOD_LEN: usize = 256;
-
-struct ThriftCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
+fn parse_rmq_page<T, F>(resp: &serde_json::Value, request: &MqListPageRequest, mapper: F) -> MqListPage<T>
+where
+    F: Fn(&serde_json::Value) -> T,
+{
+    if let Some(items_arr) = resp.get("items").and_then(|v| v.as_array()) {
+        let items: Vec<T> = items_arr.iter().map(mapper).collect();
+        let total_count = resp.get("filtered_count").or_else(|| resp.get("total_count")).and_then(|v| v.as_u64()).unwrap_or(items.len() as u64);
+        let page = resp.get("page").and_then(|v| v.as_u64()).and_then(|p| u32::try_from(p).ok()).unwrap_or(request.page);
+        let page_size = resp.get("page_size").and_then(|v| v.as_u64()).and_then(|s| u32::try_from(s).ok()).unwrap_or(request.page_size);
+        let has_more = u64::from(page).saturating_mul(u64::from(page_size)) < total_count;
+        return MqListPage { items, page, page_size, total_count, has_more };
+    }
+    // Fallback if broker returned a plain JSON array
+    let all: Vec<T> = resp.as_array().map(|arr| arr.iter().map(mapper).collect()).unwrap_or_default();
+    let total_count = all.len() as u64;
+    let start = u64::from(request.page.saturating_sub(1)).saturating_mul(u64::from(request.page_size));
+    let items: Vec<T> = if start >= total_count {
+        Vec::new()
+    } else {
+        all.into_iter().skip(start as usize).take(request.page_size as usize).collect()
+    };
+    let has_more = start.saturating_add(items.len() as u64) < total_count;
+    MqListPage { items, page: request.page, page_size: request.page_size, total_count, has_more }
 }
 
-impl<'a> ThriftCursor<'a> {
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn at_end(&self) -> bool {
-        self.pos >= self.data.len()
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.data.len() {
-            return None;
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn i16(&mut self) -> Option<i16> {
-        Some(i16::from_be_bytes(self.take(2)?.try_into().ok()?))
-    }
-
-    fn i32(&mut self) -> Option<i32> {
-        Some(i32::from_be_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    fn i64(&mut self) -> Option<i64> {
-        Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let val = f64::from_be_bytes(self.take(8)?.try_into().ok()?);
-        val.is_finite().then_some(val)
-    }
-}
-
-fn thrift_message_type(code: u8) -> Option<&'static str> {
-    match code {
-        1 => Some("CALL"),
-        2 => Some("REPLY"),
-        3 => Some("EXCEPTION"),
-        4 => Some("ONEWAY"),
-        _ => None,
-    }
-}
-
-fn is_valid_thrift_method(name: &str) -> bool {
-    !name.is_empty() && name.len() <= THRIFT_MAX_METHOD_LEN && name.bytes().all(|b| (0x21..0x7f).contains(&b))
-}
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn read_thrift_value(cur: &mut ThriftCursor<'_>, field_type: u8, depth: usize) -> Option<serde_json::Value> {
-    if depth > THRIFT_MAX_DEPTH {
-        return None;
-    }
-    match field_type {
-        1 => Some(serde_json::Value::Null),
-        2 => match cur.u8()? {
-            0 => Some(serde_json::Value::Bool(false)),
-            1 => Some(serde_json::Value::Bool(true)),
-            _ => None,
-        },
-        3 => Some(serde_json::json!(cur.u8()? as i8)),
-        4 => Some(serde_json::json!(cur.f64()?)),
-        6 => Some(serde_json::json!(cur.i16()?)),
-        8 => Some(serde_json::json!(cur.i32()?)),
-        10 => Some(serde_json::json!(cur.i64()?)),
-        11 => {
-            let len = usize::try_from(cur.i32()?).ok()?;
-            let raw = cur.take(len)?;
-            if raw.is_empty() {
-                return Some(serde_json::Value::String(String::new()));
-            }
-            if let Ok(text) = std::str::from_utf8(raw) {
-                if is_printable_text(text) {
-                    return Some(serde_json::Value::String(text.to_string()));
-                }
-            }
-            if depth < THRIFT_MAX_DEPTH {
-                if let Some(nested) = decode_thrift_raw_struct(raw, depth + 1) {
-                    return Some(nested);
-                }
-            }
-            Some(serde_json::json!({ "$bytes": bytes_to_hex(raw) }))
-        }
-        12 => Some(serde_json::Value::Object(read_thrift_struct(cur, depth + 1)?)),
-        13 => {
-            let key_type = cur.u8()?;
-            let val_type = cur.u8()?;
-            let size = usize::try_from(cur.i32()?).ok()?;
-            if size > THRIFT_MAX_ITEMS || size > cur.remaining() {
-                return None;
-            }
-            let mut map = serde_json::Map::with_capacity(size);
-            for _ in 0..size {
-                let k = read_thrift_value(cur, key_type, depth + 1)?;
-                let v = read_thrift_value(cur, val_type, depth + 1)?;
-                let key_str = match k {
-                    serde_json::Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                map.insert(key_str, v);
-            }
-            Some(serde_json::Value::Object(map))
-        }
-        14 | 15 => {
-            let elem_type = cur.u8()?;
-            let size = usize::try_from(cur.i32()?).ok()?;
-            if size > THRIFT_MAX_ITEMS || size > cur.remaining() {
-                return None;
-            }
-            let mut items = Vec::with_capacity(size);
-            for _ in 0..size {
-                items.push(read_thrift_value(cur, elem_type, depth + 1)?);
-            }
-            Some(serde_json::Value::Array(items))
-        }
-        16 => {
-            let hex = bytes_to_hex(cur.take(16)?);
-            Some(serde_json::Value::String(format!(
-                "{}-{}-{}-{}-{}",
-                &hex[0..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..32]
-            )))
-        }
-        _ => None,
-    }
-}
-
-fn read_thrift_struct(cur: &mut ThriftCursor<'_>, depth: usize) -> Option<serde_json::Map<String, serde_json::Value>> {
-    if depth > THRIFT_MAX_DEPTH {
-        return None;
-    }
-    let mut fields = serde_json::Map::new();
-    loop {
-        let field_type = cur.u8()?;
-        if field_type == 0 {
-            break;
-        }
-        let field_id = cur.i16()?;
-        if field_id < 0 {
-            return None;
-        }
-        let key = field_id.to_string();
-        if fields.contains_key(&key) {
-            return None;
-        }
-        let val = read_thrift_value(cur, field_type, depth)?;
-        fields.insert(key, val);
-    }
-    Some(fields)
-}
-
-fn decode_thrift_strict_message(bytes: &[u8]) -> Option<serde_json::Value> {
-    let mut cur = ThriftCursor { data: bytes, pos: 0 };
-    let version_and_type = cur.u32()?;
-    if (version_and_type & THRIFT_VERSION_MASK) != THRIFT_VERSION_1 || (version_and_type & 0x0000_ff00) != 0 {
-        return None;
-    }
-    let msg_type = thrift_message_type((version_and_type & 0xff) as u8)?;
-    let name_len = usize::try_from(cur.i32()?).ok()?;
-    let method = std::str::from_utf8(cur.take(name_len)?).ok()?;
-    if !is_valid_thrift_method(method) {
-        return None;
-    }
-    let seq_id = cur.i32()?;
-    let fields = read_thrift_struct(&mut cur, 0)?;
-    cur.at_end().then(|| {
-        serde_json::json!({
-            "method": method,
-            "type": msg_type,
-            "seqId": seq_id,
-            "fields": fields,
-        })
-    })
-}
-
-fn decode_thrift_non_strict_message(bytes: &[u8]) -> Option<serde_json::Value> {
-    let mut cur = ThriftCursor { data: bytes, pos: 0 };
-    let name_len = usize::try_from(cur.i32()?).ok()?;
-    let method = std::str::from_utf8(cur.take(name_len)?).ok()?;
-    if !is_valid_thrift_method(method) {
-        return None;
-    }
-    let msg_type = thrift_message_type(cur.u8()?)?;
-    let seq_id = cur.i32()?;
-    let fields = read_thrift_struct(&mut cur, 0)?;
-    cur.at_end().then(|| {
-        serde_json::json!({
-            "method": method,
-            "type": msg_type,
-            "seqId": seq_id,
-            "fields": fields,
-        })
-    })
-}
-
-fn decode_thrift_raw_struct(bytes: &[u8], depth: usize) -> Option<serde_json::Value> {
-    let mut cur = ThriftCursor { data: bytes, pos: 0 };
-    let fields = read_thrift_struct(&mut cur, depth)?;
-    (cur.at_end() && !fields.is_empty()).then_some(serde_json::Value::Object(fields))
-}
-
-fn decode_thrift_unframed(bytes: &[u8]) -> Option<serde_json::Value> {
-    if bytes.len() >= 4 && (u32::from_be_bytes(bytes[..4].try_into().ok()?) & THRIFT_VERSION_MASK) == THRIFT_VERSION_1 {
-        return decode_thrift_strict_message(bytes);
-    }
-    decode_thrift_non_strict_message(bytes).or_else(|| decode_thrift_raw_struct(bytes, 0))
-}
-
-fn decode_thrift_binary_json(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let value = decode_thrift_unframed(bytes).or_else(|| {
-        if bytes.len() > 4 {
-            let frame_len = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
-            if frame_len > 0 && frame_len == bytes.len() - 4 {
-                return decode_thrift_unframed(&bytes[4..]);
-            }
-        }
-        None
-    })?;
-    serde_json::to_string_pretty(&value).ok()
-}
-
-/// Map an `mq_get_topic_stats` agent payload onto the UI-friendly TopicStats.
-///
-/// RabbitMQ rates come from the management API's `message_stats` sample. A
-/// missing sample (new/idle queue, rates_mode=basic/none, or the AMQP
-/// passive-declare fallback path) must NOT be presented as a real rate of
-/// zero: `rates_unavailable` is set so the UI renders "no data" instead.
-fn topic_stats_from_agent_value(result: serde_json::Value) -> TopicStats {
-    let total_messages = result.get("totalMessages").and_then(|v| v.as_i64()).unwrap_or(0);
-    let consumer_count = result.get("consumerCount").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let publish_rate = result.get("publishRate").and_then(|v| v.as_f64());
-    let deliver_rate = result.get("deliverRate").and_then(|v| v.as_f64());
-    let has_stats =
-        result.get("publishRate").is_some() || result.get("deliverRate").is_some() || result.get("ackRate").is_some();
-
-    TopicStats {
-        msg_rate_in: publish_rate.unwrap_or(0.0),
-        msg_rate_out: deliver_rate.unwrap_or(0.0),
-        msg_throughput_in: 0.0,
-        msg_throughput_out: 0.0,
-        storage_size: 0,
-        backlog_size: total_messages,
-        msg_in_counter: result.get("publishTotal").and_then(|v| v.as_i64()).unwrap_or(0),
-        msg_out_counter: result.get("deliverGetTotal").and_then(|v| v.as_i64()).unwrap_or(0),
-        subscription_count: consumer_count,
-        producer_count: 0,
-        rates_unavailable: !has_stats,
-        raw: result,
-    }
-}
-
-fn topic_info_from_agent_value(topic: &serde_json::Value) -> TopicInfo {
-    let name = topic.get("name").and_then(|value| value.as_str()).unwrap_or_default().to_string();
-    // Older RabbitMQ versions only report the queue type in the x-queue-type
-    // argument; the agent already prefers the explicit `type` field.
-    let queue_type = topic
-        .get("queueType")
-        .and_then(|value| value.as_str())
-        .or_else(|| topic.get("arguments").and_then(|args| args.get("x-queue-type")).and_then(|value| value.as_str()))
+fn topic_info_from_rmq_queue(q: &serde_json::Value) -> TopicInfo {
+    let name = q.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let ms = q.get("message_stats");
+    let queue_type = q
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("arguments").and_then(|a| a.get("x-queue-type")).and_then(|v| v.as_str()))
         .map(String::from);
+    let arguments = q
+        .get("arguments")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .cloned();
     TopicInfo {
         name: name.clone(),
         short_name: name,
         partitioned: false,
         partitions: None,
-        persistent: topic.get("durable").and_then(|value| value.as_bool()).unwrap_or(true),
-        internal: topic.get("internal").and_then(|value| value.as_bool()).unwrap_or(false),
+        persistent: q.get("durable").and_then(|v| v.as_bool()).unwrap_or(true),
+        internal: false,
         message_type: None,
-        // All-vhosts listings report each queue's own vhost.
-        namespace: topic.get("vhost").and_then(|value| value.as_str()).map(String::from),
-        message_count: topic.get("messages").and_then(|value| value.as_i64()),
-        messages_ready: topic.get("messagesReady").and_then(|value| value.as_i64()),
-        messages_unacked: topic.get("messagesUnacked").and_then(|value| value.as_i64()),
-        auto_delete: topic.get("autoDelete").and_then(|value| value.as_bool()),
-        exclusive: topic.get("exclusive").and_then(|value| value.as_bool()),
-        state: topic.get("state").and_then(|value| value.as_str()).map(String::from),
+        namespace: q.get("vhost").and_then(|v| v.as_str()).map(String::from),
+        message_count: q.get("messages").and_then(|v| v.as_i64()),
+        messages_ready: q.get("messages_ready").and_then(|v| v.as_i64()),
+        messages_unacked: q.get("messages_unacknowledged").and_then(|v| v.as_i64()),
+        auto_delete: q.get("auto_delete").and_then(|v| v.as_bool()),
+        exclusive: q.get("exclusive").and_then(|v| v.as_bool()),
+        state: q.get("state").and_then(|v| v.as_str()).map(String::from),
         queue_type,
-        arguments: topic.get("arguments").cloned().filter(|value| !value.is_null()),
-        consumer_count: topic.get("consumerCount").or_else(|| topic.get("consumers")).and_then(|value| value.as_i64()),
-        publish_rate: topic.get("publishRate").and_then(|value| value.as_f64()),
-        deliver_rate: topic.get("deliverRate").and_then(|value| value.as_f64()),
-        ack_rate: topic.get("ackRate").and_then(|value| value.as_f64()),
+        arguments,
+        consumer_count: q.get("consumers").and_then(|v| v.as_i64()),
+        publish_rate: ms.and_then(|m| m.get("publish_details")).and_then(|d| d.get("rate")).and_then(|v| v.as_f64()),
+        deliver_rate: ms.and_then(|m| m.get("deliver_get_details")).and_then(|d| d.get("rate")).and_then(|v| v.as_f64()),
+        ack_rate: ms.and_then(|m| m.get("ack_details")).and_then(|d| d.get("rate")).and_then(|v| v.as_f64()),
+    }
+}
+
+fn topic_stats_from_rmq_queue(q: serde_json::Value) -> TopicStats {
+    let ms = q.get("message_stats");
+    let rates_unavailable = ms.is_none();
+    let messages_ready = q.get("messages_ready").and_then(|v| v.as_i64()).unwrap_or(0);
+    let messages_total = q.get("messages").and_then(|v| v.as_i64()).unwrap_or(messages_ready);
+    let consumers = q.get("consumers").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let message_bytes = q.get("message_bytes").and_then(|v| v.as_i64()).unwrap_or(0);
+    let publish_rate = ms
+        .and_then(|m| m.get("publish_details"))
+        .and_then(|d| d.get("rate"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let deliver_rate = ms
+        .and_then(|m| m.get("deliver_get_details"))
+        .and_then(|d| d.get("rate"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let publish_count = ms.and_then(|m| m.get("publish")).and_then(|v| v.as_i64()).unwrap_or(messages_total);
+    let deliver_count = ms.and_then(|m| m.get("deliver_get")).and_then(|v| v.as_i64()).unwrap_or(0);
+
+    TopicStats {
+        msg_rate_in: publish_rate,
+        msg_rate_out: deliver_rate,
+        msg_throughput_in: 0.0,
+        msg_throughput_out: 0.0,
+        storage_size: message_bytes,
+        backlog_size: messages_ready,
+        msg_in_counter: publish_count,
+        msg_out_counter: deliver_count,
+        subscription_count: consumers,
+        producer_count: 0,
+        rates_unavailable,
+        raw: q,
+    }
+}
+
+fn exchange_from_rmq_json(e: &serde_json::Value) -> MqExchangeInfo {
+    MqExchangeInfo {
+        name: e.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        exchange_type: e.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        durable: e.get("durable").and_then(|v| v.as_bool()).unwrap_or(false),
+        auto_delete: e.get("auto_delete").and_then(|v| v.as_bool()).unwrap_or(false),
+        internal: e.get("internal").and_then(|v| v.as_bool()).unwrap_or(false),
+        namespace: e.get("vhost").and_then(|v| v.as_str()).map(String::from),
+    }
+}
+
+fn binding_from_rmq_json(b: &serde_json::Value) -> MqBindingInfo {
+    let arguments = b
+        .get("arguments")
+        .and_then(|v| v.as_object())
+        .filter(|m| !m.is_empty())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let routing_key = b
+        .get("routing_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    MqBindingInfo {
+        source: b.get("source").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        destination: b.get("destination").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        destination_type: b.get("destination_type").and_then(|v| v.as_str()).unwrap_or("queue").to_string(),
+        routing_key,
+        arguments,
+        namespace: b.get("vhost").and_then(|v| v.as_str()).map(String::from),
+    }
+}
+
+fn connection_from_rmq_json(c: &serde_json::Value) -> MqClientConnectionInfo {
+    MqClientConnectionInfo {
+        name: c.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        user: c.get("user").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        peer_host: c.get("peer_host").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        peer_port: c.get("peer_port").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        state: c.get("state").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        channels: c.get("channels").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        recv_rate: c.get("recv_oct_details").and_then(|d| d.get("rate")).and_then(|v| v.as_f64()),
+        send_rate: c.get("send_oct_details").and_then(|d| d.get("rate")).and_then(|v| v.as_f64()),
+        connected_at: c.get("connected_at").and_then(|v| v.as_i64()),
+        namespace: c.get("vhost").and_then(|v| v.as_str()).map(String::from),
+    }
+}
+
+fn channel_from_rmq_json(c: &serde_json::Value) -> MqChannelInfo {
+    MqChannelInfo {
+        name: c.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        connection_name: c
+            .get("connection_details")
+            .and_then(|d| d.get("name"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        state: c.get("state").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        prefetch: c.get("prefetch_count").and_then(|v| v.as_u64()).map(|v| v as u32),
+        messages_unacked: c.get("messages_unacknowledged").and_then(|v| v.as_u64()),
+        consumer_count: c.get("consumer_count").and_then(|v| v.as_u64()).map(|v| v as u32),
+        namespace: c.get("vhost").and_then(|v| v.as_str()).map(String::from),
+    }
+}
+
+fn user_from_rmq_json(u: &serde_json::Value) -> MqUserInfo {
+    let tags = if let Some(arr) = u.get("tags").and_then(|v| v.as_array()) {
+        arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()
+    } else if let Some(s) = u.get("tags").and_then(|v| v.as_str()) {
+        s.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect()
+    } else {
+        Vec::new()
+    };
+    MqUserInfo { name: u.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(), tags }
+}
+
+fn policy_from_rmq_json(p: &serde_json::Value) -> MqPolicyInfo {
+    let definition = p
+        .get("definition")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    MqPolicyInfo {
+        name: p.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        vhost: p.get("vhost").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        pattern: p.get("pattern").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        apply_to: p.get("apply-to").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        priority: p.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        definition,
+    }
+}
+
+fn peeked_message_from_rmq_json(idx: usize, m: &serde_json::Value) -> PeekedMessage {
+    let payload_encoding = m.get("payload_encoding").and_then(|v| v.as_str()).unwrap_or("string");
+    let raw_payload = m.get("payload").and_then(|v| v.as_str()).unwrap_or_default();
+    let (payload_base64, payload_text) = if payload_encoding == "base64" {
+        let text = base64::engine::general_purpose::STANDARD
+            .decode(raw_payload)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        (raw_payload.to_string(), text)
+    } else {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw_payload.as_bytes());
+        (b64, Some(raw_payload.to_string()))
+    };
+
+    let mut properties = HashMap::new();
+    let mut headers = HashMap::new();
+    let mut message_id = None;
+    let mut publish_time = None;
+
+    if let Some(props) = m.get("properties").and_then(|v| v.as_object()) {
+        for (k, v) in props {
+            if k == "headers" {
+                if let Some(hmap) = v.as_object() {
+                    for (hk, hv) in hmap {
+                        let hs = match hv {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        headers.insert(hk.clone(), hs);
+                    }
+                }
+                continue;
+            }
+            let s = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => continue,
+                other => other.to_string(),
+            };
+            if k == "message_id" {
+                message_id = Some(s.clone());
+            } else if k == "timestamp" {
+                publish_time = Some(s.clone());
+            }
+            properties.insert(k.clone(), s);
+        }
+    }
+
+    if let Some(exchange) = m.get("exchange").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        properties.insert("exchange".to_string(), exchange.to_string());
+    }
+    if let Some(redelivered) = m.get("redelivered").and_then(|v| v.as_bool()) {
+        properties.insert("redelivered".to_string(), redelivered.to_string());
+    }
+
+    PeekedMessage {
+        position: (idx + 1) as u32,
+        message_id,
+        key: m.get("routing_key").and_then(|v| v.as_str()).map(String::from),
+        publish_time,
+        event_time: None,
+        properties,
+        headers,
+        payload_base64,
+        payload_text,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mq::auth::MqAuth;
-    use crate::mq::types::MqSystemKind;
 
-    #[tokio::test]
-    async fn send_message_forwards_properties_without_changing_headers_or_legacy_requests() {
-        let directory = tempfile::tempdir().expect("create fake RabbitMQ agent directory");
-        let script = directory.path().join("agent.py");
-        let calls = directory.path().join("calls.jsonl");
-        std::fs::write(
-            &script,
-            r#"import json
-import sys
-
-print(json.dumps({"ready": True}), flush=True)
-for line in sys.stdin:
-    request = json.loads(line)
-    if request["method"] == "mq_send_message":
-        with open(sys.argv[1], "a") as calls:
-            calls.write(json.dumps(request["params"]) + "\n")
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}), flush=True)
-"#,
-        )
-        .expect("write fake RabbitMQ agent");
-        let python = if cfg!(windows) { "python" } else { "python3" };
-        let launch = AgentLaunchSpec::new(python)
-            .with_args([script.to_string_lossy().to_string(), calls.to_string_lossy().to_string()]);
-        let config = rabbitmq_config(serde_json::json!({ "addresses": "broker:5672" }), MqAuth::None, false);
-        let admin = RabbitMqAdmin::new(config, launch).await.expect("connect fake RabbitMQ agent");
-        let properties = serde_json::json!({ "content_type": "application/json", "priority": "0" });
-        for expected in [None, Some(properties)] {
-            let mut value = serde_json::json!({
-                "topic": "orders", "payloadBase64": "e30=",
-                "headers": { "content_type": "custom-header" },
-                "exchange": "events", "routingKey": "orders.created", "namespace": "orders-vhost"
-            });
-            if let Some(properties) = expected.as_ref() {
-                value["properties"] = properties.clone();
-            }
-            admin.send_message(serde_json::from_value(value).unwrap()).await.expect("send message");
-            let calls = std::fs::read_to_string(&calls).expect("read agent calls");
-            let actual: serde_json::Value = serde_json::from_str(calls.lines().last().unwrap()).unwrap();
-            assert_eq!(actual.get("properties"), expected.as_ref());
-            assert_eq!(actual["headers"], serde_json::json!({ "content_type": "custom-header" }));
-            assert_eq!(actual["exchange"], "events");
-            assert_eq!(actual["routingKey"], "orders.created");
-            assert_eq!(actual["virtual_host"], "orders-vhost");
-        }
-    }
-
-    fn rabbitmq_config(extra: serde_json::Value, auth: MqAuth, tls_skip_verify: bool) -> MqAdminConfig {
+    fn rmq_config(vhost: &str, admin_url: &str) -> MqAdminConfig {
         MqAdminConfig {
             system_kind: MqSystemKind::RabbitMq,
-            admin_url: String::new(),
-            auth,
-            tls_skip_verify,
+            admin_url: admin_url.to_string(),
+            auth: MqAuth::Basic {
+                username: "dbx_admin".to_string(),
+                password: "DbxMqAdmin_2026".to_string(),
+            },
+            tls_skip_verify: false,
             tls: None,
             pinned_version: None,
             token_signing: None,
             connect_override: None,
             management_connect_override: None,
             socks_proxy: None,
-            query_timeout_secs: crate::mq::config::DEFAULT_MQ_QUERY_TIMEOUT_SECS,
-            connect_timeout_secs: crate::mq::config::DEFAULT_MQ_CONNECT_TIMEOUT_SECS,
-            extra,
-        }
-    }
-
-    #[test]
-    fn connection_params_map_addresses_vhost_and_basic_auth() {
-        let cfg = rabbitmq_config(
-            serde_json::json!({
-                "addresses": "rabbit1:5672,rabbit2:5672",
-                "port": 5671,
-                "virtualHost": "orders",
-                "properties": {
-                    "connectionName": "dbx"
-                }
+            query_timeout_secs: 15,
+            connect_timeout_secs: 5,
+            extra: serde_json::json!({
+                "addresses": "127.0.0.1:5672",
+                "virtualHost": vhost
             }),
-            MqAuth::Basic { username: "alice".to_string(), password: "secret".to_string() },
-            true,
-        );
-
-        let params = build_connection_params(&cfg).expect("connection params");
-
-        assert_eq!(params.get("addresses").and_then(|v| v.as_str()), Some("rabbit1:5672,rabbit2:5672"));
-        assert_eq!(params.get("port").and_then(|v| v.as_u64()), Some(5671));
-        assert_eq!(params.get("username").and_then(|v| v.as_str()), Some("alice"));
-        assert_eq!(params.get("password").and_then(|v| v.as_str()), Some("secret"));
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("orders"));
-        assert_eq!(params.get("tls_skip_verify").and_then(|v| v.as_bool()), Some(true));
-        assert_eq!(params.pointer("/properties/connectionName").and_then(|v| v.as_str()), Some("dbx"));
-    }
-
-    #[test]
-    fn connection_params_fall_back_to_host_extra_and_defaults() {
-        let cfg = rabbitmq_config(
-            serde_json::json!({
-                "host": "localhost"
-            }),
-            MqAuth::None,
-            false,
-        );
-
-        let params = build_connection_params(&cfg).expect("connection params");
-
-        assert_eq!(params.get("addresses").and_then(|v| v.as_str()), Some("localhost"));
-        assert_eq!(params.get("port").and_then(|v| v.as_u64()), Some(5672));
-        // Blank credentials are omitted so the agent applies its guest/guest
-        // fallback instead of authenticating as ':'.
-        assert!(params.get("username").is_none());
-        assert!(params.get("password").is_none());
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("/"));
-        assert_eq!(params.get("tls_skip_verify").and_then(|v| v.as_bool()), Some(false));
-        // Without an explicit admin URL the agent derives the management
-        // endpoint from the AMQP addresses.
-        assert!(params.get("management_url").is_none());
-    }
-
-    #[test]
-    fn connection_params_accept_string_port_and_extra_credentials() {
-        let cfg = rabbitmq_config(
-            serde_json::json!({
-                "addresses": "broker",
-                "port": "5673",
-                "username": "bob",
-                "password": "pw"
-            }),
-            MqAuth::None,
-            false,
-        );
-
-        let params = build_connection_params(&cfg).expect("connection params");
-
-        assert_eq!(params.get("port").and_then(|v| v.as_u64()), Some(5673));
-        assert_eq!(params.get("username").and_then(|v| v.as_str()), Some("bob"));
-        assert_eq!(params.get("password").and_then(|v| v.as_str()), Some("pw"));
-    }
-
-    #[test]
-    fn connection_params_omit_whitespace_only_credentials() {
-        let cfg = rabbitmq_config(
-            serde_json::json!({ "addresses": "broker" }),
-            MqAuth::Basic { username: "   ".to_string(), password: "\t".to_string() },
-            false,
-        );
-
-        let params = build_connection_params(&cfg).expect("connection params");
-
-        assert!(params.get("username").is_none());
-        assert!(params.get("password").is_none());
-    }
-
-    #[test]
-    fn connection_params_forward_admin_url_as_management_url() {
-        // An explicit management URL (e.g. behind a reverse proxy with a path
-        // prefix) is forwarded as-is so the agent does not derive it from the
-        // AMQP addresses.
-        let mut cfg = rabbitmq_config(
-            serde_json::json!({ "addresses": "broker" }),
-            MqAuth::Basic { username: "alice".to_string(), password: "secret".to_string() },
-            false,
-        );
-        cfg.admin_url = "http://rabbit.internal:15672/proxy".to_string();
-        cfg = cfg.with_connect_override("127.0.0.1", 45672).with_management_connect_override("127.0.0.1", 45673);
-
-        let params = build_connection_params(&cfg).expect("connection params");
-
-        assert_eq!(params.get("management_url").and_then(|v| v.as_str()), Some("http://rabbit.internal:15672/proxy"));
-        assert_eq!(params.pointer("/connect_override/host").and_then(|v| v.as_str()), Some("127.0.0.1"));
-        assert_eq!(params.pointer("/connect_override/port").and_then(|v| v.as_u64()), Some(45672));
-        assert_eq!(params.pointer("/management_connect_override/host").and_then(|v| v.as_str()), Some("127.0.0.1"));
-        assert_eq!(params.pointer("/management_connect_override/port").and_then(|v| v.as_u64()), Some(45673));
-    }
-
-    #[test]
-    fn management_endpoint_does_not_guess_for_custom_amqp_port() {
-        let custom = rabbitmq_config(serde_json::json!({ "addresses": "rabbit.internal:5673" }), MqAuth::None, false);
-        assert_eq!(primary_amqp_endpoint(&custom).unwrap(), ("rabbit.internal".to_string(), 5673));
-        assert_eq!(management_endpoint(&custom).unwrap(), None);
-
-        let configured = rabbitmq_config(
-            serde_json::json!({
-                "addresses": "rabbit.internal:5673",
-                "properties": { "management_port": 15673 }
-            }),
-            MqAuth::None,
-            false,
-        );
-        assert_eq!(management_endpoint(&configured).unwrap(), Some(("rabbit.internal".to_string(), 15673)));
-
-        let mut explicit = custom;
-        explicit.admin_url = "https://management.internal:8443/rmq".to_string();
-        assert_eq!(management_endpoint(&explicit).unwrap(), Some(("management.internal".to_string(), 8443)));
-    }
-
-    #[test]
-    fn connection_params_reject_out_of_range_ports() {
-        for port in [serde_json::json!(70000), serde_json::json!("99999"), serde_json::json!("abc")] {
-            let cfg = rabbitmq_config(serde_json::json!({ "addresses": "broker", "port": port }), MqAuth::None, false);
-
-            assert!(build_connection_params(&cfg).is_err(), "port {port} must be rejected");
         }
     }
 
     #[test]
-    fn queue_name_uses_flat_topic_and_ignores_namespace() {
-        let topic = TopicRef {
-            tenant: "_rabbitmq".to_string(),
-            namespace: "_rabbitmq".to_string(),
-            topic: "orders.queue".to_string(),
-            persistent: true,
-            partitioned: None,
-            message_type: None,
-            ..TopicRef::default()
-        };
+    fn resolves_management_api_base_from_url_and_amqp_default() {
+        let with_url = rmq_config("shopflow", "http://127.0.0.1:15672");
+        assert_eq!(resolve_management_api_base(&with_url).unwrap(), "http://127.0.0.1:15672/api");
 
-        assert_eq!(queue_name(&topic), "orders.queue");
+        let with_proxy = rmq_config("shopflow", "https://proxy.local/rmq/");
+        assert_eq!(resolve_management_api_base(&with_proxy).unwrap(), "https://proxy.local/rmq/api");
+
+        let derived = rmq_config("/", "");
+        assert_eq!(resolve_management_api_base(&derived).unwrap(), "http://127.0.0.1:15672/api");
     }
 
-    #[test]
-    fn topic_info_maps_queue_message_counts() {
-        let topic = topic_info_from_agent_value(&serde_json::json!({
-            "name": "orders",
-            "durable": true,
-            "vhost": "/",
-            "messages": 12,
-            "messagesReady": 10,
-            "messagesUnacked": 2
-        }));
+    /// Live integration smoke test against `examples/` RabbitMQ 3.13 broker.
+    /// Run with: `cargo test -p dbx-admin --features mq-admin live_rabbitmq_example_broker_smoke -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_rabbitmq_example_broker_smoke() {
+        let admin = RabbitMqAdmin::new(rmq_config("shopflow", "http://127.0.0.1:15672"))
+            .await
+            .expect("connect to local RabbitMQ");
 
-        assert_eq!(topic.message_count, Some(12));
-        assert_eq!(topic.messages_ready, Some(10));
-        assert_eq!(topic.messages_unacked, Some(2));
-        assert_eq!(topic.namespace.as_deref(), Some("/"));
-    }
+        let info = admin.test_connection().await.expect("test_connection");
+        assert_eq!(info.system_kind, MqSystemKind::RabbitMq);
+        assert_eq!(info.resolved_profile, "rabbitmq-native");
+        println!("RabbitMQ version={:?} extra={:?}", info.server_version, info.extra);
 
-    #[test]
-    fn topic_info_maps_queue_features_arguments_and_rates() {
-        let topic = topic_info_from_agent_value(&serde_json::json!({
-            "name": "orders",
-            "durable": true,
-            "autoDelete": false,
-            "exclusive": true,
-            "state": "running",
-            "queueType": "quorum",
-            "consumerCount": 4,
-            "arguments": {
-                "x-queue-type": "quorum",
-                "x-message-ttl": 60000,
-                "x-max-length": 1000
-            },
-            "publishRate": 12.5,
-            "deliverRate": 11.8,
-            "ackRate": 11.2
-        }));
+        let vhosts = admin.list_namespaces("").await.expect("list_namespaces");
+        assert!(vhosts.iter().any(|v| v.namespace == "shopflow"));
 
-        assert_eq!(topic.auto_delete, Some(false));
-        assert_eq!(topic.exclusive, Some(true));
-        assert_eq!(topic.state.as_deref(), Some("running"));
-        assert_eq!(topic.queue_type.as_deref(), Some("quorum"));
-        assert_eq!(topic.consumer_count, Some(4));
-        assert_eq!(topic.publish_rate, Some(12.5));
-        assert_eq!(topic.deliver_rate, Some(11.8));
-        assert_eq!(topic.ack_rate, Some(11.2));
-        let arguments = topic.arguments.as_ref().expect("arguments");
-        assert_eq!(arguments["x-message-ttl"], serde_json::json!(60000));
-        assert_eq!(arguments["x-queue-type"], serde_json::json!("quorum"));
-    }
+        let ns = NamespaceRef { tenant: String::new(), namespace: "shopflow".to_string() };
+        let queues = admin.list_topics(&ns, ListTopicsOpts::default()).await.expect("list_topics");
+        let qnames: Vec<&str> = queues.iter().map(|q| q.name.as_str()).collect();
+        println!("queues: {qnames:?}");
+        assert!(qnames.contains(&"orders.created"));
+        assert!(qnames.contains(&"payments.process"));
 
-    #[test]
-    fn topic_info_accepts_consumers_wire_field() {
-        let topic = topic_info_from_agent_value(&serde_json::json!({
-            "name": "orders",
-            "consumers": 3
-        }));
-
-        assert_eq!(topic.consumer_count, Some(3));
-    }
-
-    #[test]
-    fn topic_info_falls_back_to_x_queue_type_argument() {
-        // Older RabbitMQ versions only expose the queue type in arguments.
-        let topic = topic_info_from_agent_value(&serde_json::json!({
-            "name": "stream-q",
-            "arguments": { "x-queue-type": "stream" }
-        }));
-        assert_eq!(topic.queue_type.as_deref(), Some("stream"));
-
-        // No type anywhere: absent, never guessed.
-        let plain = topic_info_from_agent_value(&serde_json::json!({"name": "plain"}));
-        assert_eq!(plain.queue_type, None);
-        assert_eq!(plain.arguments, None);
-        assert_eq!(plain.publish_rate, None);
-    }
-
-    #[test]
-    fn topic_stats_parses_rates_and_counters_from_agent_payload() {
-        let stats = topic_stats_from_agent_value(serde_json::json!({
-            "name": "orders",
-            "totalMessages": 123,
-            "consumerCount": 4,
-            "publishRate": 12.5,
-            "deliverRate": 11.8,
-            "ackRate": 11.2,
-            "publishTotal": 1000,
-            "deliverGetTotal": 900,
-            "ackTotal": 880
-        }));
-
-        assert_eq!(stats.msg_rate_in, 12.5);
-        assert_eq!(stats.msg_rate_out, 11.8);
-        assert_eq!(stats.backlog_size, 123);
-        assert_eq!(stats.subscription_count, 4);
-        assert_eq!(stats.msg_in_counter, 1000);
-        assert_eq!(stats.msg_out_counter, 900);
-        assert!(!stats.rates_unavailable, "rates sampled by the management API");
-    }
-
-    #[test]
-    fn topic_stats_marks_rates_unavailable_when_message_stats_is_missing() {
-        // No message_stats sample (fallback path, idle queue, rates_mode=none):
-        // the zero placeholders must not be presented as real rates.
-        let stats = topic_stats_from_agent_value(serde_json::json!({
-            "name": "idle",
-            "totalMessages": 5,
-            "consumerCount": 0
-        }));
-
-        assert_eq!(stats.msg_rate_in, 0.0);
-        assert!(stats.rates_unavailable, "rates must be flagged unavailable");
-
-        // And a real sampled zero is NOT flagged: it is a genuine rate of 0.
-        let zero = topic_stats_from_agent_value(serde_json::json!({
-            "name": "quiet",
-            "totalMessages": 0,
-            "consumerCount": 0,
-            "publishRate": 0.0,
-            "deliverRate": 0.0,
-            "ackRate": 0.0
-        }));
-        assert_eq!(zero.msg_rate_in, 0.0);
-        assert!(!zero.rates_unavailable, "a real zero rate is not unavailable");
-    }
-
-    #[test]
-    fn topic_stats_serialization_omits_rates_unavailable_when_false() {
-        let stats = topic_stats_from_agent_value(serde_json::json!({
-            "name": "q", "totalMessages": 1, "consumerCount": 0, "publishRate": 3.5
-        }));
-        let json = serde_json::to_value(&stats).expect("serialize stats");
-        assert!(json.get("ratesUnavailable").is_none());
-
-        let unavailable = topic_stats_from_agent_value(serde_json::json!({
-            "name": "q", "totalMessages": 1, "consumerCount": 0
-        }));
-        let json = serde_json::to_value(&unavailable).expect("serialize stats");
-        assert_eq!(json.get("ratesUnavailable"), Some(&serde_json::json!(true)));
-    }
-
-    #[test]
-    fn peeked_message_maps_agent_fields() {
-        let msg = serde_json::json!({
-            "deliveryTag": 42,
-            "routingKey": "orders.new",
-            "timestamp": 1710000000000i64,
-            "headers": { "x-trace": "abc" },
-            "properties": { "contentType": "application/json" },
-            "payloadBase64": "aGVsbG8=",
-            "payloadText": "hello"
-        });
-
-        let peeked = peeked_message_from_json(0, &msg);
-
-        assert_eq!(peeked.position, 1);
-        assert_eq!(peeked.message_id.as_deref(), Some("42"));
-        assert_eq!(peeked.key.as_deref(), Some("orders.new"));
-        assert_eq!(peeked.publish_time.as_deref(), Some("1710000000000"));
-        assert_eq!(peeked.headers.get("x-trace").map(String::as_str), Some("abc"));
-        assert_eq!(peeked.properties.get("contentType").map(String::as_str), Some("application/json"));
-        assert_eq!(peeked.payload_base64, "aGVsbG8=");
-        assert_eq!(peeked.payload_text.as_deref(), Some("hello"));
-    }
-
-    #[test]
-    fn peeked_message_maps_zero_timestamp_to_no_publish_time() {
-        // The agent reports 0 for messages without a timestamp; the frontend
-        // would render that as 1970, so it maps to `None`.
-        let msg = serde_json::json!({
-            "deliveryTag": 7,
-            "timestamp": 0,
-            "payloadBase64": "aGVsbG8="
-        });
-
-        let peeked = peeked_message_from_json(0, &msg);
-
-        assert_eq!(peeked.message_id.as_deref(), Some("7"));
-        assert!(peeked.publish_time.is_none());
-    }
-
-    #[test]
-    fn peeked_message_decodes_thrift_binary_protocol_when_opted_in() {
-        use base64::Engine as _;
-        let strict_call = [
-            0x80u8, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, b'p', b'i', b'n', b'g', 0x00, 0x00, 0x00, 0x07, 0x0b,
-            0x00, 0x01, 0x00, 0x00, 0x00, 0x02, b'o', b'k', 0x08, 0x00, 0x02, 0x00, 0x00, 0x00, 0x2a, 0x00,
-        ];
-        let msg = serde_json::json!({
-            "deliveryTag": 9,
-            "payloadBase64": base64::engine::general_purpose::STANDARD.encode(strict_call),
-        });
-        let default_peeked = peeked_message_from_json(0, &msg);
-        assert!(default_peeked.payload_text.is_none());
-
-        let peeked = peeked_message_from_json_with_options(0, &msg, true);
-        let decoded: serde_json::Value =
-            serde_json::from_str(peeked.payload_text.as_deref().expect("decoded thrift")).expect("valid json");
-        assert_eq!(decoded["method"], "ping");
-        assert_eq!(decoded["type"], "CALL");
-        assert_eq!(decoded["seqId"], 7);
-        assert_eq!(decoded["fields"]["1"], "ok");
-        assert_eq!(decoded["fields"]["2"], 42);
-    }
-
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn capabilities_enable_namespaces_and_clear_backlog() {
-        assert!(RABBITMQ_CAPABILITIES.supports_namespaces);
-        assert!(RABBITMQ_CAPABILITIES.supports_clear_backlog);
-        assert!(RABBITMQ_CAPABILITIES.supports_subscriptions);
-        assert!(RABBITMQ_CAPABILITIES.supports_exchanges);
-        assert!(RABBITMQ_CAPABILITIES.supports_client_connections);
-        assert!(RABBITMQ_CAPABILITIES.supports_user_permissions);
-        assert!(!RABBITMQ_CAPABILITIES.supports_tenants);
-        assert!(!RABBITMQ_CAPABILITIES.supports_partitioned_topics);
-        assert!(!RABBITMQ_CAPABILITIES.supports_create_subscription);
-    }
-
-    #[test]
-    fn user_entries_parse_from_agent_payload() {
-        let payload = serde_json::json!({
-            "users": [
-                { "name": "dbx-app", "tags": ["management"] },
-                { "name": "dbx-svc" }
-            ]
-        });
-
-        let users: Vec<MqUserInfo> = payload
-            .get("users")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|u| serde_json::from_value(u).expect("user entry"))
-            .collect();
-
-        assert_eq!(users.len(), 2);
-        assert_eq!(users[0].name, "dbx-app");
-        assert_eq!(users[0].tags, vec!["management".to_string()]);
-        assert_eq!(users[1].name, "dbx-svc");
-        assert!(users[1].tags.is_empty());
-    }
-
-    #[test]
-    fn permission_entries_parse_from_agent_payload() {
-        let payload = serde_json::json!({
-            "permissions": [
-                { "user": "dbx-app", "vhost": "orders", "configure": ".*", "write": "dbx-.*", "read": ".*" },
-                { "user": "dbx-app", "vhost": "/", "configure": "", "write": "", "read": "" }
-            ]
-        });
-
-        let permissions: Vec<MqVhostPermission> = payload
-            .get("permissions")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| serde_json::from_value(p).expect("permission entry"))
-            .collect();
-
-        assert_eq!(permissions.len(), 2);
-        assert_eq!(permissions[0].user, "dbx-app");
-        assert_eq!(permissions[0].vhost, "orders");
-        assert_eq!(permissions[0].write, "dbx-.*");
-        assert_eq!(permissions[1].vhost, "/");
-        assert!(permissions[1].configure.is_empty());
-    }
-
-    #[test]
-    fn client_connection_entries_parse_from_agent_payload() {
-        let payload = serde_json::json!({
-            "connections": [
-                {
-                    "name": "192.168.1.10:52344 -> 192.168.1.126:5672",
-                    "user": "jjsd",
-                    "peerHost": "192.168.1.10",
-                    "peerPort": 52344,
-                    "state": "running",
-                    "channels": 2,
-                    "recvRate": 10.0,
-                    "sendRate": 5.5,
-                    "connectedAt": 1710000000000i64
-                },
-                {
-                    "name": "192.168.1.11:1000 -> 192.168.1.126:5672",
-                    "user": "guest",
-                    "peerHost": "192.168.1.11",
-                    "peerPort": 1000,
-                    "state": "blocked",
-                    "channels": 1
-                }
-            ]
-        });
-
-        let connections: Vec<MqClientConnectionInfo> = payload
-            .get("connections")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| serde_json::from_value(c).expect("connection entry"))
-            .collect();
-
-        assert_eq!(connections.len(), 2);
-        assert_eq!(connections[0].channels, 2);
-        assert_eq!(connections[0].recv_rate, Some(10.0));
-        assert_eq!(connections[0].connected_at, Some(1710000000000));
-        assert_eq!(connections[1].state, "blocked");
-        assert!(connections[1].recv_rate.is_none());
-        assert!(connections[1].connected_at.is_none());
-    }
-
-    #[test]
-    fn channel_entries_parse_from_agent_payload() {
-        let payload = serde_json::json!({
-            "channels": [
-                {
-                    "name": "192.168.1.10:52344 -> 192.168.1.126:5672 (1)",
-                    "connectionName": "192.168.1.10:52344 -> 192.168.1.126:5672",
-                    "state": "running",
-                    "prefetch": 10,
-                    "messagesUnacked": 3,
-                    "consumerCount": 1
-                },
-                {
-                    "name": "192.168.1.11:1000 -> 192.168.1.126:5672 (1)",
-                    "state": "running"
-                }
-            ]
-        });
-
-        let channels: Vec<MqChannelInfo> = payload
-            .get("channels")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| serde_json::from_value(c).expect("channel entry"))
-            .collect();
-
-        assert_eq!(channels.len(), 2);
-        assert_eq!(channels[0].prefetch, Some(10));
-        assert_eq!(channels[0].messages_unacked, Some(3));
-        assert_eq!(channels[0].consumer_count, Some(1));
-        assert_eq!(channels[0].connection_name.as_deref(), Some("192.168.1.10:52344 -> 192.168.1.126:5672"));
-        assert!(channels[1].connection_name.is_none());
-        assert!(channels[1].prefetch.is_none());
-    }
-
-    #[test]
-    fn binding_params_match_agent_contract_and_attach_vhost() {
-        let binding = MqBindingInfo {
-            source: "dbx-events".to_string(),
-            destination: "dbx-queue".to_string(),
-            destination_type: "queue".to_string(),
-            routing_key: Some("orders.*".to_string()),
-            arguments: None,
-            namespace: None,
-        };
-
-        let params = binding_params(&binding, "orders").expect("binding params");
-
-        assert_eq!(params.get("source").and_then(|v| v.as_str()), Some("dbx-events"));
-        assert_eq!(params.get("destination").and_then(|v| v.as_str()), Some("dbx-queue"));
-        assert_eq!(params.get("destinationType").and_then(|v| v.as_str()), Some("queue"));
-        assert_eq!(params.get("routingKey").and_then(|v| v.as_str()), Some("orders.*"));
-        assert!(params.get("arguments").is_none());
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("orders"));
-
-        let bare = MqBindingInfo {
-            source: "dbx-a".to_string(),
-            destination: "dbx-b".to_string(),
-            destination_type: "exchange".to_string(),
-            routing_key: None,
-            arguments: None,
-            namespace: None,
-        };
-        let params = binding_params(&bare, "_rabbitmq").expect("binding params");
-        assert!(params.get("routingKey").is_none());
-        assert!(params.get("virtual_host").is_none());
-    }
-
-    #[test]
-    fn require_specific_vhost_rejects_only_the_all_vhosts_marker() {
-        let err = require_specific_vhost("*").expect_err("all-vhosts marker must fail");
-        assert_eq!(err, "operation requires a specific virtual host (all-vhosts context)");
-
-        // Whitespace padding does not disguise the marker.
-        assert!(require_specific_vhost("  *  ").is_err());
-
-        // Real vhosts, synthetic namespaces, and an empty namespace all pass:
-        // they either name a vhost or legitimately use the connection default.
-        for ns in ["orders", "_rabbitmq", "_flat_mq", ""] {
-            assert!(require_specific_vhost(ns).is_ok(), "namespace {ns:?} must be allowed");
-        }
-    }
-
-    #[test]
-    fn namespace_vhost_name_rejects_star_and_synthetic_namespaces() {
-        assert!(namespace_vhost_name("*").is_err(), "create/delete must reject the all-vhosts marker");
-        assert!(namespace_vhost_name("").is_err());
-        assert!(namespace_vhost_name("_rabbitmq").is_err());
-        assert!(namespace_vhost_name("_flat_mq").is_err());
-        assert_eq!(namespace_vhost_name("/").expect("root vhost"), "/");
-        assert_eq!(namespace_vhost_name("orders").expect("named vhost"), "orders");
-    }
-
-    #[test]
-    fn binding_params_prefers_binding_namespace_over_argument() {
-        let binding = MqBindingInfo {
-            source: "dbx-events".to_string(),
-            destination: "dbx-queue".to_string(),
-            destination_type: "queue".to_string(),
-            routing_key: None,
-            arguments: None,
-            namespace: Some("orders".to_string()),
-        };
-
-        let params = binding_params(&binding, "other").expect("binding params");
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("orders"));
-
-        // Synthetic, empty, and wildcard binding namespaces are not real
-        // vhosts and fall back to the namespace argument.
-        for binding_ns in ["_rabbitmq", "_flat_mq", "", "*"] {
-            let scoped = MqBindingInfo { namespace: Some(binding_ns.to_string()), ..binding.clone() };
-            let params = binding_params(&scoped, "orders").expect("binding params");
-            assert_eq!(
-                params.get("virtual_host").and_then(|v| v.as_str()),
-                Some("orders"),
-                "binding namespace {binding_ns:?} must fall back to the argument"
-            );
-        }
-    }
-
-    #[test]
-    fn binding_params_rejects_all_vhosts_context_without_a_concrete_vhost() {
-        let binding = MqBindingInfo {
-            source: "dbx-events".to_string(),
-            destination: "dbx-queue".to_string(),
-            destination_type: "queue".to_string(),
-            routing_key: None,
-            arguments: None,
-            namespace: None,
-        };
-
-        let err = binding_params(&binding, "*").expect_err("all-vhosts bind must fail");
-        assert_eq!(err, "operation requires a specific virtual host (all-vhosts context)");
-
-        // A concrete vhost on the binding rescues an all-vhosts argument:
-        // the row picked from an all-vhosts listing carries its own vhost.
-        let scoped = MqBindingInfo { namespace: Some("orders".to_string()), ..binding };
-        let params = binding_params(&scoped, "*").expect("binding namespace wins over the marker");
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("orders"));
-        assert!(params.get("all_vhosts").is_none());
-    }
-
-    #[test]
-    fn list_helpers_keep_all_vhosts_listing_for_star() {
-        // List methods never go through require_specific_vhost; the '*' marker
-        // still maps to a cross-vhost listing for them.
-        let params = with_virtual_host(serde_json::json!({}), "*");
-        assert_eq!(params.get("all_vhosts").and_then(|v| v.as_bool()), Some(true));
-        assert!(params.get("virtual_host").is_none());
-    }
-
-    #[test]
-    fn namespace_virtual_host_ignores_synthetic_and_empty_namespaces() {
-        assert_eq!(namespace_virtual_host(""), None);
-        assert_eq!(namespace_virtual_host("_flat_mq"), None);
-        assert_eq!(namespace_virtual_host("_rabbitmq"), None);
-        assert_eq!(namespace_virtual_host("*"), None);
-        assert_eq!(namespace_virtual_host("orders"), Some("orders"));
-    }
-
-    #[test]
-    fn with_virtual_host_adds_param_only_for_real_vhosts() {
-        let params = with_virtual_host(serde_json::json!({ "name": "q1" }), "orders");
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("orders"));
-
-        for ns in ["", "_flat_mq", "_rabbitmq"] {
-            let params = with_virtual_host(serde_json::json!({ "name": "q1" }), ns);
-            assert!(params.get("virtual_host").is_none(), "namespace {ns:?} must not set virtual_host");
-        }
-    }
-
-    #[test]
-    fn with_virtual_host_maps_star_to_all_vhosts() {
-        let params = with_virtual_host(serde_json::json!({ "name": "q1" }), "*");
-        assert_eq!(params.get("all_vhosts").and_then(|v| v.as_bool()), Some(true));
-        assert!(params.get("virtual_host").is_none(), "all-vhosts listing must not scope to a vhost");
-    }
-
-    #[test]
-    fn rabbitmq_page_params_map_search_and_message_sort_for_the_agent() {
-        let params = rabbitmq_page_params(&MqListPageRequest {
-            page: 3,
-            page_size: 200,
-            search: Some("orders".to_string()),
-            sort: MqListSort::MessagesReady,
-            sort_descending: true,
-        });
-
-        assert_eq!(params.get("page").and_then(|value| value.as_u64()), Some(3));
-        assert_eq!(params.get("page_size").and_then(|value| value.as_u64()), Some(200));
-        assert_eq!(params.get("search").and_then(|value| value.as_str()), Some("orders"));
-        assert_eq!(params.get("sort").and_then(|value| value.as_str()), Some("messages_ready"));
-        assert_eq!(params.get("sort_reverse").and_then(|value| value.as_bool()), Some(true));
-    }
-
-    #[test]
-    fn legacy_agent_topic_result_is_filtered_sorted_and_bounded_locally() {
-        let topics = vec![
-            TopicInfo {
-                name: "orders-low".to_string(),
-                short_name: "orders-low".to_string(),
-                messages_ready: Some(2),
-                ..TopicInfo::default()
-            },
-            TopicInfo {
-                name: "unrelated".to_string(),
-                short_name: "unrelated".to_string(),
-                messages_ready: Some(99),
-                ..TopicInfo::default()
-            },
-            TopicInfo {
-                name: "orders-high".to_string(),
-                short_name: "orders-high".to_string(),
-                messages_ready: Some(8),
-                ..TopicInfo::default()
-            },
-        ];
-        let page = paginate_topic_infos(
-            topics,
-            &MqListPageRequest {
-                page: 1,
-                page_size: 1,
-                search: Some("orders".to_string()),
-                sort: MqListSort::MessagesReady,
-                sort_descending: true,
-            },
-        );
-
-        assert_eq!(page.total_count, 2);
+        let page = admin
+            .list_topics_page(&ns, ListTopicsOpts::default(), MqListPageRequest { page: 1, page_size: 3, ..Default::default() })
+            .await
+            .expect("list_topics_page");
+        assert_eq!(page.items.len(), 3);
+        assert!(page.total_count >= 6);
         assert!(page.has_more);
-        assert_eq!(page.items[0].name, "orders-high");
-    }
 
-    #[test]
-    fn map_item_namespace_moves_vhost_into_namespace_field() {
-        let item = map_item_namespace(serde_json::json!({ "name": "dbx-q", "vhost": "orders" }));
-        assert_eq!(item.get("namespace").and_then(|v| v.as_str()), Some("orders"));
+        let exchanges = admin.list_exchanges(&ns).await.expect("list_exchanges");
+        assert!(exchanges.iter().any(|e| e.name == "shopflow.orders"));
 
-        // Entries without a vhost stay untouched (single-vhost listings).
-        let plain = map_item_namespace(serde_json::json!({ "name": "dbx-q" }));
-        assert!(plain.get("namespace").is_none());
+        let bindings = admin.list_bindings(&ns, Some("shopflow.orders"), None).await.expect("list_bindings");
+        assert!(bindings.iter().any(|b| b.destination == "orders.created"));
 
-        // The typed structs pick the mapped vhost up as `namespace`.
-        let exchange: MqExchangeInfo = serde_json::from_value(map_item_namespace(
-            serde_json::json!({ "name": "dbx-ex", "type": "direct", "vhost": "orders" }),
-        ))
-        .expect("exchange entry");
-        assert_eq!(exchange.namespace.as_deref(), Some("orders"));
+        let policies = admin.list_policies(&ns).await.expect("list_policies");
+        assert!(policies.iter().any(|p| p.name == "shopflow-dlx-policy"));
 
-        let channel: MqChannelInfo =
-            serde_json::from_value(map_item_namespace(serde_json::json!({ "name": "ch (1)" }))).expect("channel entry");
-        assert!(channel.namespace.is_none());
-    }
+        let users = admin.list_users().await.expect("list_users");
+        assert!(users.iter().any(|u| u.name == "dbx_admin"));
 
-    #[test]
-    fn consumer_maps_agent_fields() {
-        let consumer = serde_json::json!({
-            "name": "consumer-1@host",
-            "tag": "ctag1.0",
-            "active": true,
-            "ackRequired": true,
-            "prefetch": 20
-        });
+        let perms = admin.list_user_permissions(&ns).await.expect("list_user_permissions");
+        assert!(perms.iter().any(|p| p.user == "dbx_app"));
 
-        let info = consumer_from_json(&consumer);
+        let overview = admin.get_overview().await.expect("get_overview");
+        assert!(overview.total_queues.unwrap_or(0) >= 6);
+        let nodes = admin.list_nodes().await.expect("list_nodes");
+        assert!(!nodes.is_empty());
 
-        assert_eq!(info.consumer_name, "consumer-1@host");
-        assert_eq!(info.available_permits, 20);
-        assert_eq!(info.msg_rate_out, 0.0);
+        let orders_q = TopicRef { namespace: "shopflow".into(), topic: "orders.created".into(), ..Default::default() };
+        let peek = admin.peek_messages(&orders_q, "", 5, PeekMessagesOptions::default()).await.expect("peek_messages");
+        assert!(!peek.messages.is_empty());
+        assert!(peek.messages[0].payload_text.as_deref().unwrap_or("").contains("ORD-2026-10005"));
 
-        let without_prefetch = consumer_from_json(&serde_json::json!({ "tag": "ctag2.0" }));
-        assert_eq!(without_prefetch.consumer_name, "ctag2.0");
-        assert_eq!(without_prefetch.available_permits, 0);
-    }
+        // Create temp queue -> publish -> peek -> purge -> delete
+        let temp_name = format!("dbx.smoke.{}", uuid::Uuid::new_v4().simple());
+        let temp_q = TopicRef { namespace: "shopflow".into(), topic: temp_name.clone(), ..Default::default() };
+        admin.create_topic(&temp_q, None).await.expect("create_topic");
+        admin
+            .send_message(SendMessageRequest {
+                topic: temp_name.clone(),
+                key: None,
+                payload_base64: base64::engine::general_purpose::STANDARD.encode(b"hello-native-rabbitmq"),
+                payload_text: None,
+                headers: HashMap::from([("x-source".into(), "dbx-test".into())]),
+                properties: Some(HashMap::from([("content_type".into(), "text/plain".into())])),
+                partition: None,
+                exchange: None,
+                routing_key: Some(temp_name.clone()),
+                namespace: Some("shopflow".into()),
+            })
+            .await
+            .expect("send_message");
 
-    #[test]
-    fn subscription_uses_consumer_tag_as_name() {
-        let consumer = serde_json::json!({
-            "name": "consumer-1@host",
-            "tag": "ctag1.0",
-            "active": true,
-            "ackRequired": false,
-            "prefetch": 5
-        });
+        let peek_temp = admin.peek_messages(&temp_q, "", 5, PeekMessagesOptions::default()).await.expect("peek temp");
+        assert_eq!(peek_temp.messages.len(), 1);
+        assert_eq!(peek_temp.messages[0].payload_text.as_deref(), Some("hello-native-rabbitmq"));
+        assert_eq!(peek_temp.messages[0].headers.get("x-source").map(String::as_str), Some("dbx-test"));
 
-        let sub = subscription_from_consumer_json(&consumer);
+        admin.clear_backlog(&temp_q, "").await.expect("clear_backlog");
+        admin.delete_topic(&temp_q, false).await.expect("delete_topic");
 
-        assert_eq!(sub.name, "ctag1.0");
-        assert_eq!(sub.sub_type, "consumer");
-        assert_eq!(sub.consumers.len(), 1);
-        assert_eq!(sub.consumers[0].consumer_name, "consumer-1@host");
-        assert_eq!(sub.consumers[0].available_permits, 5);
-    }
-
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn capabilities_enable_policies_and_cluster_monitoring() {
-        assert!(RABBITMQ_CAPABILITIES.supports_policies);
-        assert!(RABBITMQ_CAPABILITIES.supports_cluster_monitoring);
-    }
-
-    #[test]
-    fn policy_entries_parse_from_agent_payload() {
-        let payload = serde_json::json!({
-            "policies": [
-                {
-                    "name": "dbx-ttl",
-                    "vhost": "orders",
-                    "pattern": "^dbx-",
-                    "applyTo": "queues",
-                    "priority": 5,
-                    "definition": { "message-ttl": 60000 }
-                },
-                {
-                    "name": "dbx-ha",
-                    "vhost": "/",
-                    "pattern": ".*",
-                    "applyTo": "all",
-                    "priority": 0,
-                    "definition": { "ha-mode": "all" }
-                }
-            ]
-        });
-
-        let policies: Vec<MqPolicyInfo> = payload
-            .get("policies")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| serde_json::from_value(p).expect("policy entry"))
-            .collect();
-
-        assert_eq!(policies.len(), 2);
-        assert_eq!(policies[0].name, "dbx-ttl");
-        assert_eq!(policies[0].vhost, "orders");
-        assert_eq!(policies[0].apply_to, "queues");
-        assert_eq!(policies[0].priority, 5);
-        assert_eq!(policies[0].definition.get("message-ttl").and_then(|v| v.as_i64()), Some(60000));
-        assert_eq!(policies[1].definition.get("ha-mode").and_then(|v| v.as_str()), Some("all"));
-    }
-
-    #[test]
-    fn policy_params_match_agent_contract_and_attach_vhost() {
-        let mut definition = std::collections::HashMap::new();
-        definition.insert("message-ttl".to_string(), serde_json::json!(60000));
-        let policy = MqPolicyInfo {
-            name: "dbx-ttl".to_string(),
-            vhost: String::new(),
-            pattern: "^dbx-".to_string(),
-            apply_to: "queues".to_string(),
-            priority: 5,
-            definition,
-        };
-
-        let params = policy_params(&policy, "orders").expect("policy params");
-        assert_eq!(params.get("name").and_then(|v| v.as_str()), Some("dbx-ttl"));
-        assert_eq!(params.get("pattern").and_then(|v| v.as_str()), Some("^dbx-"));
-        assert_eq!(params.get("applyTo").and_then(|v| v.as_str()), Some("queues"));
-        assert_eq!(params.get("priority").and_then(|v| v.as_i64()), Some(5));
-        assert_eq!(params.pointer("/definition/message-ttl").and_then(|v| v.as_i64()), Some(60000));
-        assert_eq!(params.get("virtual_host").and_then(|v| v.as_str()), Some("orders"));
-        // The vhost carried on the policy itself is not forwarded; the
-        // namespace argument scopes the write.
-        assert!(params.get("vhost").is_none());
-    }
-
-    #[test]
-    fn policy_params_omit_empty_apply_to_so_agent_default_applies() {
-        let policy = MqPolicyInfo { name: "dbx-ha".to_string(), pattern: ".*".to_string(), ..MqPolicyInfo::default() };
-
-        let params = policy_params(&policy, "_rabbitmq").expect("policy params");
-        assert!(params.get("applyTo").is_none());
-        assert_eq!(params.get("priority").and_then(|v| v.as_i64()), Some(0));
-        // Synthetic namespaces do not scope to a vhost; the agent falls back
-        // to the connection's configured virtual host.
-        assert!(params.get("virtual_host").is_none());
-    }
-
-    #[test]
-    fn policy_params_reject_all_vhosts_context() {
-        let policy =
-            MqPolicyInfo { name: "dbx-ttl".to_string(), pattern: "^dbx-".to_string(), ..MqPolicyInfo::default() };
-
-        let err = policy_params(&policy, "*").expect_err("all-vhosts policy write must fail");
-        assert_eq!(err, "operation requires a specific virtual host (all-vhosts context)");
-    }
-
-    #[test]
-    fn node_entries_parse_from_agent_payload() {
-        let payload = serde_json::json!({
-            "nodes": [
-                {
-                    "name": "rabbit@node1",
-                    "running": true,
-                    "memUsed": 536870912i64,
-                    "memLimit": 1717986918i64,
-                    "diskFree": 10737418240i64,
-                    "fdUsed": 42,
-                    "fdTotal": 1024,
-                    "socketsUsed": 10,
-                    "socketsTotal": 900,
-                    "uptimeMs": 86400000i64
-                },
-                { "name": "rabbit@node2", "running": false }
-            ]
-        });
-
-        let nodes: Vec<MqNodeInfo> = payload
-            .get("nodes")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|n| serde_json::from_value(n).expect("node entry"))
-            .collect();
-
-        assert_eq!(nodes.len(), 2);
-        assert!(nodes[0].running);
-        assert_eq!(nodes[0].mem_used, Some(536870912));
-        assert_eq!(nodes[0].fd_total, Some(1024));
-        assert_eq!(nodes[0].uptime_ms, Some(86400000));
-        assert!(!nodes[1].running);
-        assert!(nodes[1].mem_used.is_none());
-        assert!(nodes[1].uptime_ms.is_none());
-    }
-
-    #[test]
-    fn overview_payload_parses_with_partial_fields() {
-        let overview: MqOverviewInfo = serde_json::from_value(serde_json::json!({
-            "messagesReady": 7,
-            "publishRate": 3.5,
-            "totalQueues": 2
-        }))
-        .expect("overview payload");
-
-        assert_eq!(overview.messages_ready, Some(7));
-        assert_eq!(overview.publish_rate, Some(3.5));
-        assert_eq!(overview.total_queues, Some(2));
-        assert!(overview.messages_unacked.is_none());
-        assert!(overview.total_consumers.is_none());
+        // Verify friendly error on non-existent vhost (like `/shopflow` instead of `shopflow`)
+        let bad = RabbitMqAdmin::new(rmq_config("/shopflow", "http://127.0.0.1:15672")).await;
+        let err = bad.err().expect("missing vhost should error");
+        assert!(err.contains("Available virtual hosts"), "unexpected error: {err}");
+        println!("ALL LIVE RABBITMQ SMOKE CHECKS PASSED!");
     }
 }

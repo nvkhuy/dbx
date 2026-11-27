@@ -876,13 +876,11 @@ async fn get_adapter(
     state.mq_registry.get_or_build_config(conn_id, mqc, agent_launch).await.map(|build| build.adapter)
 }
 
-/// Resolve the MQ agent launch spec for agent-backed systems (Kafka, RocketMQ, RabbitMQ).
-/// Returns `None` for native REST systems so the registry skips agent resolution.
+/// Resolve the MQ agent launch spec for agent-backed systems (RocketMQ).
+/// Returns `None` for native Rust systems (Pulsar, Kafka, RabbitMQ) so the registry skips agent resolution.
 pub fn resolve_mq_agent_launch_spec(mqc: &MqAdminConfig, state: &AppState) -> Option<AgentLaunchSpec> {
     let agent_key = match mqc.system_kind {
-        MqSystemKind::Kafka => "kafka",
         MqSystemKind::RocketMq => "rocketmq",
-        MqSystemKind::RabbitMq => "rabbitmq",
         _ => return None,
     };
     let agent_state = state.agent_manager.load_state();
@@ -898,11 +896,6 @@ pub fn resolve_mq_agent_launch_spec(mqc: &MqAdminConfig, state: &AppState) -> Op
             None
         }
     }
-}
-
-#[deprecated(note = "use resolve_mq_agent_launch_spec")]
-pub fn resolve_kafka_launch_spec(mqc: &MqAdminConfig, state: &AppState) -> Option<AgentLaunchSpec> {
-    resolve_mq_agent_launch_spec(mqc, state)
 }
 
 async fn ensure_connection_writable(state: &AppState, conn_id: &str, operation: &str) -> Result<(), String> {

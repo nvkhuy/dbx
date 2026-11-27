@@ -52,9 +52,9 @@ export function agentDriverInstallKey(dbType: DatabaseType | undefined, driverPr
   if (dbType === "dameng") return "dameng";
   if (dbType === "gbase") return "gbase8a";
   if (dbType === "mq") {
-    if (driverProfile === "kafka") return "kafka";
+    // Apache Kafka and RabbitMQ run through built-in native Rust adapters (no external agent required).
+    if (driverProfile === "kafka" || driverProfile === "rabbitmq") return undefined;
     if (driverProfile === "rocketmq") return "rocketmq";
-    if (driverProfile === "rabbitmq") return "rabbitmq";
     return undefined;
   }
   return driverProfile && driverProfile !== dbType ? driverProfile : dbType;
