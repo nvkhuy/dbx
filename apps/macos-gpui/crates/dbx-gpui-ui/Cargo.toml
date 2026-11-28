@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
+regex.workspace = true
+serde.workspace = true

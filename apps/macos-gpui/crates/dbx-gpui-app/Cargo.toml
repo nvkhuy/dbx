@@ -5,20 +5,28 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["sqlite-bundled", "os-keyring"]
+default = ["sqlite-bundled", "os-keyring", "mq-admin", "sqlserver-native-attention", "system-fonts"]
 sqlite-bundled = ["dbx-core/sqlite-bundled"]
 sqlite-multiple-ciphers = ["dbx-core/sqlite-multiple-ciphers"]
 os-keyring = ["dbx-core/os-keyring"]
+mq-admin = ["dbx-core/mq-admin", "dbx-admin/mq-admin"]
+sqlserver-native-attention = ["dbx-core/sqlserver-native-attention"]
+system-fonts = ["dbx-core/system-fonts"]
+postgres-legacy-tls = ["dbx-core/postgres-legacy-tls"]
 duckdb-sidecar = ["dbx-core/duckdb-sidecar", "dbx-data/duckdb-sidecar"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 chrono.workspace = true
+dbx-admin.workspace = true
 dbx-core.workspace = true
 dbx-data.workspace = true
 dbx-drivers.workspace = true
+dbx-formats.workspace = true
 dbx-gpui-grid.workspace = true
 dbx-gpui-ui.workspace = true
+dbx-platform.workspace = true
 dbx-sql.workspace = true
 dbx-types.workspace = true
 dirs = "6"
@@ -26,6 +34,8 @@ gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 gpui_tokio.workspace = true
 log.workspace = true
+notify = { version = "7", default-features = false, features = ["macos_kqueue"] }
+regex.workspace = true
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 serde.workspace = true
 serde_json.workspace = true

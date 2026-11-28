@@ -34,6 +34,7 @@ dbx-gpui-ui = { path = "crates/dbx-gpui-ui" }
 dbx-gpui-grid = { path = "crates/dbx-gpui-grid" }
 
 # Existing DBX pure-Rust backend crates (reused directly, zero IPC)
+dbx-admin = { path = "../../crates/dbx-admin", default-features = false }
 dbx-core = { path = "../../crates/dbx-core", default-features = false }
 dbx-data = { path = "../../crates/dbx-data", default-features = false }
 dbx-drivers = { path = "../../crates/dbx-drivers", default-features = false }
@@ -162,6 +163,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 [patch.crates-io]
 # DBX database driver patches (matching root Cargo.toml)
+rumqttc = { path = "../../vendor/rumqttc" }
 tiberius = { path = "../../vendor/tiberius" }
 tokio-postgres = { git = "https://github.com/t8y2/tokio-postgres-gaussdb.git", rev = "5f37ebd1ae8e2c81ac07b89a046c9319f7a1bc89" }
 postgres-types = { git = "https://github.com/t8y2/tokio-postgres-gaussdb.git", rev = "5f37ebd1ae8e2c81ac07b89a046c9319f7a1bc89" }

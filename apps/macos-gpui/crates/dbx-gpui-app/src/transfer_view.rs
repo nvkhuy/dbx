@@ -5,17 +5,45 @@ use dbx_core::xlsx_export::{XlsxWorksheetData, build_xlsx_workbook};
 use dbx_gpui_ui::{
     DbxIcon, DbxTheme, TextFieldView, badge, h_flex, icon, primary_button, toolbar_button, v_flex,
 };
-use dbx_types::types::TableInfo;
-use gpui::{Context, Entity, PathPromptOptions, SharedString, Window, div, prelude::*, px, rgb};
+use dbx_types::types::{ColumnInfo, TableInfo};
+use gpui::{
+    ClipboardItem, Context, Entity, PathPromptOptions, SharedString, Window, div, prelude::*, px,
+    rgb,
+};
 use gpui_tokio::Tokio;
 
-use crate::core_bridge::{DbxCoreGlobal, execute_dml_statements, execute_sql};
+use crate::core_bridge::{
+    DbxCoreGlobal, execute_dml_statements, execute_sql, load_table_columns,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferSubTab {
     Export,
     ImportSql,
     CrossDbTransfer,
+    DataGenerate,
+    ModelGenerate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelLang {
+    TypeScript,
+    Rust,
+    Go,
+    Python,
+    Java,
+}
+
+impl ModelLang {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TypeScript => "TypeScript",
+            Self::Rust => "Rust",
+            Self::Go => "Go",
+            Self::Python => "Python",
+            Self::Java => "Java",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +102,13 @@ pub struct DataTransferView {
     target_table_input: Entity<TextFieldView>,
     target_db_input: Entity<TextFieldView>,
 
+    // Data Generate & Model Generate state
+    gen_rows_input: Entity<TextFieldView>,
+    gen_sql_preview: String,
+    model_lang: ModelLang,
+    model_code_preview: String,
+    cached_columns: Vec<ColumnInfo>,
+
     running: bool,
     log_lines: Vec<String>,
     status: Option<(bool, SharedString)>,
@@ -117,6 +152,11 @@ impl DataTransferView {
                 .with_value(active_database.clone())
                 .with_monospace(true)
         });
+        let gen_rows_input = cx.new(|cx| {
+            TextFieldView::new("xfer-gen-rows", "Rows to generate (e.g. 25)", theme, cx)
+                .with_value("25")
+                .with_monospace(true)
+        });
 
         Self {
             theme,
@@ -136,6 +176,11 @@ impl DataTransferView {
             source_table_input,
             target_table_input,
             target_db_input,
+            gen_rows_input,
+            gen_sql_preview: String::new(),
+            model_lang: ModelLang::TypeScript,
+            model_code_preview: String::new(),
+            cached_columns: Vec::new(),
             running: false,
             log_lines: Vec::new(),
             status: None,
@@ -150,10 +195,120 @@ impl DataTransferView {
             &self.source_table_input,
             &self.target_table_input,
             &self.target_db_input,
+            &self.gen_rows_input,
         ] {
             f.update(cx, |i, cx| i.set_theme(theme, cx));
         }
         cx.notify();
+    }
+
+    fn load_columns_and_generate(&mut self, execute_inserts: bool, cx: &mut Context<Self>) {
+        let Some(conn_id) = self.active_connection_id.clone() else {
+            self.status = Some((false, SharedString::from("Connect to a database first")));
+            cx.notify();
+            return;
+        };
+        let Some(table) = self.tables.get(self.selected_export_table).cloned() else {
+            self.status = Some((false, SharedString::from("Select a table first")));
+            cx.notify();
+            return;
+        };
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let db = self.active_database.clone();
+        let schema = self.active_schema.clone();
+        let table_name = table.name.clone();
+        let row_count = self
+            .gen_rows_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(25)
+            .clamp(1, 5000);
+        let lang = self.model_lang;
+        let is_model = self.sub_tab == TransferSubTab::ModelGenerate;
+
+        self.running = true;
+        cx.notify();
+
+        let task = Tokio::spawn(cx, async move {
+            let cols = load_table_columns(
+                &state,
+                &conn_id,
+                &db,
+                schema.as_deref().unwrap_or(""),
+                &table_name,
+            )
+            .await?;
+            if !is_model && execute_inserts {
+                let stmts = generate_fake_inserts(&table_name, &cols, row_count);
+                let ok_count = execute_dml_statements(&state, &conn_id, &db, schema.as_deref(), &stmts).await?;
+                Ok::<_, String>((cols, Some(ok_count)))
+            } else {
+                Ok::<_, String>((cols, None))
+            }
+        });
+
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok((cols, inserted))) => {
+                let _ = this.update(cx, |v, cx| {
+                    v.running = false;
+                    v.cached_columns = cols.clone();
+                    if is_model {
+                        v.model_code_preview = generate_model_code(&table.name, &cols, lang);
+                        v.status = Some((
+                            true,
+                            SharedString::from(format!(
+                                "Generated {} model for `{}` ({} fields)",
+                                lang.label(),
+                                table.name,
+                                cols.len()
+                            )),
+                        ));
+                    } else {
+                        let stmts = generate_fake_inserts(&table.name, &cols, row_count);
+                        v.gen_sql_preview = stmts.join("\n");
+                        if let Some(cnt) = inserted {
+                            v.log_lines.push(format!(
+                                "Inserted {cnt} generated rows into `{}`",
+                                table.name
+                            ));
+                            v.status = Some((
+                                true,
+                                SharedString::from(format!(
+                                    "Inserted {cnt} generated rows into `{}`",
+                                    table.name
+                                )),
+                            ));
+                        } else {
+                            v.status = Some((
+                                true,
+                                SharedString::from(format!(
+                                    "Previewed {row_count} INSERT statements for `{}`",
+                                    table.name
+                                )),
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |v, cx| {
+                    v.running = false;
+                    v.status = Some((false, SharedString::from(err)));
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |v, cx| {
+                    v.running = false;
+                    v.status = Some((false, SharedString::from(err.to_string())));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn run_table_export(&mut self, cx: &mut Context<Self>) {
@@ -488,8 +643,10 @@ impl Render for DataTransferView {
 
         let sub_tabs = [
             (TransferSubTab::Export, "Export (CSV / JSON / SQL / Excel)", DbxIcon::Download),
-            (TransferSubTab::ImportSql, "Import & SQL File Runner", DbxIcon::Upload),
-            (TransferSubTab::CrossDbTransfer, "Cross-DB Data Transfer", DbxIcon::ArrowLeftRight),
+            (TransferSubTab::ImportSql, "Import & SQL Runner", DbxIcon::Upload),
+            (TransferSubTab::CrossDbTransfer, "Cross-DB Transfer", DbxIcon::ArrowLeftRight),
+            (TransferSubTab::DataGenerate, "Data Generator", DbxIcon::Play),
+            (TransferSubTab::ModelGenerate, "Model Codegen", DbxIcon::Code),
         ];
 
         let mut header_tabs = h_flex()
@@ -792,6 +949,186 @@ impl Render for DataTransferView {
                     )
                     .into_any_element()
             }
+            TransferSubTab::DataGenerate => {
+                let mut table_pills = h_flex().gap(px(6.0)).flex_wrap();
+                for (idx, tbl) in self.tables.iter().take(30).enumerate() {
+                    let sel = idx == self.selected_export_table;
+                    table_pills = table_pills.child(
+                        div()
+                            .id(("gen-tbl", idx))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(if sel { theme.bg_selected } else { theme.bg_elevated })
+                            .border_1()
+                            .border_color(if sel { theme.border_focus } else { theme.border })
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_export_table = idx;
+                                cx.notify();
+                            }))
+                            .child(tbl.name.clone()),
+                    );
+                }
+                let copy_sql = self.gen_sql_preview.clone();
+                v_flex()
+                    .gap(px(12.0))
+                    .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_primary).child("Synthetic Test Data Generator"))
+                    .child(table_pills)
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .child(div().w(px(180.0)).child(self.gen_rows_input.clone()))
+                            .child(
+                                toolbar_button("gen-preview-btn", "Preview SQL", &theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.load_columns_and_generate(false, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                primary_button("gen-insert-btn", "Generate & Insert", &theme)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_columns_and_generate(true, cx);
+                                    })),
+                            )
+                            .when(!self.gen_sql_preview.is_empty(), |el| {
+                                el.child(
+                                    toolbar_button("gen-copy-sql", "Copy SQL", &theme).on_click(
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_sql.clone(),
+                                            ));
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .when(!self.gen_sql_preview.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(theme.r_sm())
+                                .bg(theme.bg_editor)
+                                .border_1()
+                                .border_color(theme.border)
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .child(
+                                    self.gen_sql_preview
+                                        .lines()
+                                        .take(30)
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            TransferSubTab::ModelGenerate => {
+                let mut table_pills = h_flex().gap(px(6.0)).flex_wrap();
+                for (idx, tbl) in self.tables.iter().take(30).enumerate() {
+                    let sel = idx == self.selected_export_table;
+                    table_pills = table_pills.child(
+                        div()
+                            .id(("mdl-tbl", idx))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(if sel { theme.bg_selected } else { theme.bg_elevated })
+                            .border_1()
+                            .border_color(if sel { theme.border_focus } else { theme.border })
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_export_table = idx;
+                                this.load_columns_and_generate(false, cx);
+                            }))
+                            .child(tbl.name.clone()),
+                    );
+                }
+                let langs = [
+                    ModelLang::TypeScript,
+                    ModelLang::Rust,
+                    ModelLang::Go,
+                    ModelLang::Python,
+                    ModelLang::Java,
+                ];
+                let copy_code = self.model_code_preview.clone();
+                v_flex()
+                    .gap(px(12.0))
+                    .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme.text_primary).child("Table-to-Model Code Generator"))
+                    .child(table_pills)
+                    .child(
+                        h_flex()
+                            .gap(px(6.0))
+                            .children(langs.into_iter().map(|lang| {
+                                let active = self.model_lang == lang;
+                                div()
+                                    .id(SharedString::from(format!("mdl-lang-{}", lang.label())))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(theme.r_sm())
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(if active { theme.bg_selected } else { theme.bg_elevated })
+                                    .text_color(if active { theme.accent } else { theme.text_secondary })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.model_lang = lang;
+                                        if let Some(t) = this.tables.get(this.selected_export_table) {
+                                            if !this.cached_columns.is_empty() {
+                                                this.model_code_preview = generate_model_code(
+                                                    &t.name,
+                                                    &this.cached_columns,
+                                                    lang,
+                                                );
+                                                cx.notify();
+                                                return;
+                                            }
+                                        }
+                                        this.load_columns_and_generate(false, cx);
+                                    }))
+                                    .child(lang.label())
+                            }))
+                            .child(
+                                primary_button("mdl-gen-btn", "Generate Model", &theme).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.load_columns_and_generate(false, cx);
+                                    }),
+                                ),
+                            )
+                            .when(!self.model_code_preview.is_empty(), |el| {
+                                el.child(
+                                    toolbar_button("mdl-copy-btn", "Copy Code", &theme).on_click(
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_code.clone(),
+                                            ));
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .when(!self.model_code_preview.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(theme.r_sm())
+                                .bg(theme.bg_editor)
+                                .border_1()
+                                .border_color(theme.border)
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .child(self.model_code_preview.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
         };
 
         v_flex()
@@ -1044,6 +1381,192 @@ fn build_inserts_from_json(table: &str, raw: &str) -> Result<Vec<String>, String
     Ok(stmts)
 }
 
+pub fn generate_fake_inserts(
+    table: &str,
+    columns: &[ColumnInfo],
+    count: usize,
+) -> Vec<String> {
+    let cols: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    if cols.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 1..=count {
+        let row: Vec<serde_json::Value> = columns
+            .iter()
+            .map(|c| {
+                let dt = c.data_type.to_ascii_lowercase();
+                let nm = c.name.to_ascii_lowercase();
+                if dt.contains("bool") {
+                    serde_json::json!(i % 2 == 0)
+                } else if dt.contains("int") || dt.contains("serial") {
+                    serde_json::json!(i as i64)
+                } else if dt.contains("float")
+                    || dt.contains("double")
+                    || dt.contains("dec")
+                    || dt.contains("num")
+                    || dt.contains("real")
+                {
+                    serde_json::json!((i as f64) * 12.5)
+                } else if nm.contains("email") {
+                    serde_json::json!(format!("user{i}@example.com"))
+                } else if dt.contains("date") || dt.contains("time") {
+                    serde_json::json!(format!("2026-01-{:02}T10:00:00Z", ((i - 1) % 28) + 1))
+                } else if dt.contains("json") {
+                    serde_json::json!(format!("{{\"idx\":{i}}}"))
+                } else {
+                    serde_json::json!(format!("{}_{i}", c.name))
+                }
+            })
+            .collect();
+        out.push(build_single_insert(table, &cols, &row));
+    }
+    out
+}
+
+fn to_pascal_case(s: &str) -> String {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let mut chs = p.chars();
+            match chs.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+pub fn generate_model_code(table: &str, columns: &[ColumnInfo], lang: ModelLang) -> String {
+    let type_name = to_pascal_case(table);
+    let mut out = String::new();
+    match lang {
+        ModelLang::TypeScript => {
+            out.push_str(&format!("export interface {type_name} {{\n"));
+            for c in columns {
+                let dt = c.data_type.to_ascii_lowercase();
+                let ts = if dt.contains("bool") {
+                    "boolean"
+                } else if dt.contains("int")
+                    || dt.contains("float")
+                    || dt.contains("double")
+                    || dt.contains("dec")
+                    || dt.contains("num")
+                    || dt.contains("real")
+                {
+                    "number"
+                } else if dt.contains("json") {
+                    "Record<string, unknown>"
+                } else {
+                    "string"
+                };
+                let opt = if c.is_nullable { " | null" } else { "" };
+                out.push_str(&format!("  {}: {ts}{opt};\n", c.name));
+            }
+            out.push_str("}\n");
+        }
+        ModelLang::Rust => {
+            out.push_str("#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]\n");
+            out.push_str(&format!("pub struct {type_name} {{\n"));
+            for c in columns {
+                let dt = c.data_type.to_ascii_lowercase();
+                let base = if dt.contains("bool") {
+                    "bool"
+                } else if dt.contains("bigint") {
+                    "i64"
+                } else if dt.contains("int") {
+                    "i32"
+                } else if dt.contains("float")
+                    || dt.contains("double")
+                    || dt.contains("dec")
+                    || dt.contains("real")
+                {
+                    "f64"
+                } else if dt.contains("json") {
+                    "serde_json::Value"
+                } else {
+                    "String"
+                };
+                let ty = if c.is_nullable {
+                    format!("Option<{base}>")
+                } else {
+                    base.to_string()
+                };
+                out.push_str(&format!("    pub {}: {ty},\n", c.name));
+            }
+            out.push_str("}\n");
+        }
+        ModelLang::Go => {
+            out.push_str(&format!("type {type_name} struct {{\n"));
+            for c in columns {
+                let dt = c.data_type.to_ascii_lowercase();
+                let base = if dt.contains("bool") {
+                    "bool"
+                } else if dt.contains("int") {
+                    "int64"
+                } else if dt.contains("float") || dt.contains("double") || dt.contains("dec") {
+                    "float64"
+                } else {
+                    "string"
+                };
+                let ptr = if c.is_nullable { "*" } else { "" };
+                out.push_str(&format!(
+                    "\t{} {ptr}{base} `json:\"{}\" db:\"{}\"`\n",
+                    to_pascal_case(&c.name),
+                    c.name,
+                    c.name
+                ));
+            }
+            out.push_str("}\n");
+        }
+        ModelLang::Python => {
+            out.push_str("from dataclasses import dataclass\nfrom typing import Optional, Any\n\n@dataclass\n");
+            out.push_str(&format!("class {type_name}:\n"));
+            for c in columns {
+                let dt = c.data_type.to_ascii_lowercase();
+                let base = if dt.contains("bool") {
+                    "bool"
+                } else if dt.contains("int") {
+                    "int"
+                } else if dt.contains("float") || dt.contains("double") || dt.contains("dec") {
+                    "float"
+                } else if dt.contains("json") {
+                    "dict[str, Any]"
+                } else {
+                    "str"
+                };
+                let ty = if c.is_nullable {
+                    format!("Optional[{base}] = None")
+                } else {
+                    base.to_string()
+                };
+                out.push_str(&format!("    {}: {ty}\n", c.name));
+            }
+        }
+        ModelLang::Java => {
+            out.push_str(&format!("public record {type_name}(\n"));
+            for (i, c) in columns.iter().enumerate() {
+                let dt = c.data_type.to_ascii_lowercase();
+                let ty = if dt.contains("bool") {
+                    "Boolean"
+                } else if dt.contains("bigint") {
+                    "Long"
+                } else if dt.contains("int") {
+                    "Integer"
+                } else if dt.contains("float") || dt.contains("double") || dt.contains("dec") {
+                    "Double"
+                } else {
+                    "String"
+                };
+                let comma = if i + 1 < columns.len() { "," } else { "" };
+                out.push_str(&format!("    {ty} {}{comma}\n", c.name));
+            }
+            out.push_str(") {}\n");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,5 +1583,36 @@ mod tests {
         let inserts = build_inserts_from_csv("users", &String::from_utf8(csv).unwrap()).unwrap();
         assert_eq!(inserts.len(), 1);
         assert!(inserts[0].contains("INSERT INTO \"users\""));
+    }
+
+    #[test]
+    fn generates_fake_inserts_and_models() {
+        let cols: Vec<ColumnInfo> = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "id",
+                "data_type": "INTEGER",
+                "is_nullable": false,
+                "is_primary_key": true
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "name": "email",
+                "data_type": "TEXT",
+                "is_nullable": true,
+                "is_primary_key": false
+            }))
+            .unwrap(),
+        ];
+        let stmts = generate_fake_inserts("user_profiles", &cols, 3);
+        assert_eq!(stmts.len(), 3);
+        assert!(stmts[0].contains("user1@example.com"));
+
+        let ts = generate_model_code("user_profiles", &cols, ModelLang::TypeScript);
+        assert!(ts.contains("export interface UserProfiles"));
+        assert!(ts.contains("email: string | null;"));
+
+        let rs = generate_model_code("user_profiles", &cols, ModelLang::Rust);
+        assert!(rs.contains("pub struct UserProfiles"));
+        assert!(rs.contains("pub email: Option<String>,"));
     }
 }

@@ -5,11 +5,11 @@ use dbx_gpui_ui::{
     DbxIcon, DbxTheme, TextFieldView, badge, h_flex, icon, primary_button, toolbar_button, v_flex,
 };
 use dbx_types::types::ColumnInfo;
-use gpui::{Context, Entity, EventEmitter, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{ClipboardItem, Context, Entity, EventEmitter, SharedString, Window, div, prelude::*, px};
 use gpui_tokio::Tokio;
 
 use crate::core_bridge::{
-    DbxCoreGlobal, execute_sql, load_database_tables, load_table_columns,
+    DbxCoreGlobal, execute_dml_statements, execute_sql, load_database_tables, load_table_columns,
 };
 use crate::transfer_view::build_single_insert;
 
@@ -38,10 +38,13 @@ struct DataDiffSummary {
     only_in_target: usize,
     modified: usize,
     preview_rows: Vec<(String, &'static str, String)>,
+    sync_statements: Vec<String>,
     sync_sql: String,
 }
 
-/// Native GPUI Schema Diff & Data Compare Workbench wired directly to `dbx-core`.
+/// v1-parity Schema Diff & Data Compare Workbench:
+/// - Schema Diff: ADDED/REMOVED/MODIFIED tables & columns + CREATE/ALTER/DROP SQL + direct Deploy to Target
+/// - Data Compare: custom Key Column picker + INSERT, UPDATE, and DELETE sync SQL + direct Execute Sync
 pub struct DiffCompareView {
     theme: DbxTheme,
     mode: DiffMode,
@@ -53,12 +56,15 @@ pub struct DiffCompareView {
     dst_db_input: Entity<TextFieldView>,
     src_table_input: Entity<TextFieldView>,
     dst_table_input: Entity<TextFieldView>,
+    key_col_input: Entity<TextFieldView>,
 
     running: bool,
+    applying: bool,
     schema_diffs: Vec<TableSchemaDiffRow>,
+    migration_statements: Vec<String>,
     migration_sql: SharedString,
     data_diff: Option<DataDiffSummary>,
-    error: Option<SharedString>,
+    status: Option<(bool, SharedString)>,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffCompareView {}
@@ -82,13 +88,17 @@ impl DiffCompareView {
                 .with_monospace(true)
         });
         let src_table_input = cx.new(|cx| {
-            TextFieldView::new("diff-src-tbl", "Source table (Data Compare)", theme, cx)
+            TextFieldView::new("diff-src-tbl", "Source table", theme, cx)
                 .with_value("users")
                 .with_monospace(true)
         });
         let dst_table_input = cx.new(|cx| {
-            TextFieldView::new("diff-dst-tbl", "Target table (Data Compare)", theme, cx)
+            TextFieldView::new("diff-dst-tbl", "Target table", theme, cx)
                 .with_value("users")
+                .with_monospace(true)
+        });
+        let key_col_input = cx.new(|cx| {
+            TextFieldView::new("diff-key-col", "Key col (empty = col 0)", theme, cx)
                 .with_monospace(true)
         });
 
@@ -102,11 +112,14 @@ impl DiffCompareView {
             dst_db_input,
             src_table_input,
             dst_table_input,
+            key_col_input,
             running: false,
+            applying: false,
             schema_diffs: Vec::new(),
+            migration_statements: Vec::new(),
             migration_sql: SharedString::default(),
             data_diff: None,
-            error: None,
+            status: None,
         }
     }
 
@@ -117,6 +130,7 @@ impl DiffCompareView {
             &self.dst_db_input,
             &self.src_table_input,
             &self.dst_table_input,
+            &self.key_col_input,
         ] {
             f.update(cx, |i, cx| i.set_theme(theme, cx));
         }
@@ -128,95 +142,161 @@ impl DiffCompareView {
             self.connections.get(self.src_conn_idx).cloned(),
             self.connections.get(self.dst_conn_idx).cloned(),
         ) else {
-            self.error = Some(SharedString::from("Select both Source and Target connections"));
+            self.status = Some((false, SharedString::from("Select source and target connections")));
             cx.notify();
             return;
         };
-
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
         let src_db = self.src_db_input.read(cx).value().trim().to_string();
         let dst_db = self.dst_db_input.read(cx).value().trim().to_string();
-        let state = cx.global::<DbxCoreGlobal>().state.clone();
 
         self.running = true;
-        self.error = None;
+        self.status = None;
         cx.notify();
 
         let task = Tokio::spawn(cx, async move {
-            {
-                let mut map = state.configs.write().await;
-                map.insert(src.id.clone(), src.clone());
-                map.insert(dst.id.clone(), dst.clone());
+            let (_, src_sc, src_tables) =
+                load_database_tables(&state, &src.id, src.db_type, &src_db).await?;
+            let (_, dst_sc, dst_tables) =
+                load_database_tables(&state, &dst.id, dst.db_type, &dst_db).await?;
+            let src_schema = src_sc.unwrap_or_default();
+            let dst_schema = dst_sc.unwrap_or_default();
+
+            let src_set: BTreeSet<String> = src_tables.iter().map(|t| t.name.clone()).collect();
+            let dst_set: BTreeSet<String> = dst_tables.iter().map(|t| t.name.clone()).collect();
+            let all_names: BTreeSet<String> = src_set.union(&dst_set).cloned().collect();
+
+            let mut rows = Vec::new();
+            let mut stmts = Vec::new();
+
+            for tbl in all_names {
+                match (src_set.contains(&tbl), dst_set.contains(&tbl)) {
+                    (true, false) => {
+                        let cols =
+                            load_table_columns(&state, &src.id, &src_db, &src_schema, &tbl)
+                                .await
+                                .unwrap_or_default();
+                        let col_defs: Vec<String> = cols
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "  \"{}\" {}{}",
+                                    c.name,
+                                    c.data_type,
+                                    if c.is_nullable { "" } else { " NOT NULL" }
+                                )
+                            })
+                            .collect();
+                        stmts.push(format!(
+                            "CREATE TABLE \"{tbl}\" (\n{}\n);",
+                            col_defs.join(",\n")
+                        ));
+                        rows.push(TableSchemaDiffRow {
+                            table: tbl,
+                            kind: "ADDED",
+                            detail: format!("Missing in target ({} columns)", cols.len()),
+                        });
+                    }
+                    (false, true) => {
+                        stmts.push(format!("-- DROP TABLE \"{tbl}\";"));
+                        rows.push(TableSchemaDiffRow {
+                            table: tbl,
+                            kind: "REMOVED",
+                            detail: "Only exists in target".to_string(),
+                        });
+                    }
+                    (true, true) => {
+                        let scols: Vec<ColumnInfo> =
+                            load_table_columns(&state, &src.id, &src_db, &src_schema, &tbl)
+                                .await
+                                .unwrap_or_default();
+                        let dcols: Vec<ColumnInfo> =
+                            load_table_columns(&state, &dst.id, &dst_db, &dst_schema, &tbl)
+                                .await
+                                .unwrap_or_default();
+                        let smap: BTreeMap<String, &ColumnInfo> =
+                            scols.iter().map(|c| (c.name.clone(), c)).collect();
+                        let dmap: BTreeMap<String, &ColumnInfo> =
+                            dcols.iter().map(|c| (c.name.clone(), c)).collect();
+                        let mut diffs = Vec::new();
+                        for (cname, c) in &smap {
+                            match dmap.get(cname) {
+                                None => {
+                                    diffs.push(format!("+ {cname} ({})", c.data_type));
+                                    stmts.push(format!(
+                                        "ALTER TABLE \"{tbl}\" ADD COLUMN \"{cname}\" {};",
+                                        c.data_type
+                                    ));
+                                }
+                                Some(dc) if !dc.data_type.eq_ignore_ascii_case(&c.data_type) => {
+                                    diffs.push(format!(
+                                        "~ {cname}: {} → {}",
+                                        dc.data_type, c.data_type
+                                    ));
+                                    stmts.push(format!(
+                                        "ALTER TABLE \"{tbl}\" ALTER COLUMN \"{cname}\" TYPE {};",
+                                        c.data_type
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        for cname in dmap.keys() {
+                            if !smap.contains_key(cname) {
+                                diffs.push(format!("- {cname}"));
+                                stmts.push(format!(
+                                    "ALTER TABLE \"{tbl}\" DROP COLUMN \"{cname}\";"
+                                ));
+                            }
+                        }
+                        if diffs.is_empty() {
+                            rows.push(TableSchemaDiffRow {
+                                table: tbl,
+                                kind: "SAME",
+                                detail: format!("Identical ({} cols)", scols.len()),
+                            });
+                        } else {
+                            rows.push(TableSchemaDiffRow {
+                                table: tbl,
+                                kind: "MODIFIED",
+                                detail: diffs.join(", "),
+                            });
+                        }
+                    }
+                    (false, false) => {}
+                }
             }
-            let s_db = if src_db.is_empty() {
-                src.database.clone().unwrap_or_else(|| "main".to_string())
-            } else {
-                src_db
-            };
-            let d_db = if dst_db.is_empty() {
-                dst.database.clone().unwrap_or_else(|| "main".to_string())
-            } else {
-                dst_db
-            };
 
-            let (_, s_schema, s_tables) =
-                load_database_tables(&state, &src.id, src.db_type, &s_db).await?;
-            let (_, d_schema, d_tables) =
-                load_database_tables(&state, &dst.id, dst.db_type, &d_db).await?;
-
-            let mut s_map: BTreeMap<String, Vec<ColumnInfo>> = BTreeMap::new();
-            for t in s_tables.iter().take(60) {
-                let cols = load_table_columns(
-                    &state,
-                    &src.id,
-                    &s_db,
-                    s_schema.as_deref().unwrap_or(""),
-                    &t.name,
-                )
-                .await
-                .unwrap_or_default();
-                s_map.insert(t.name.clone(), cols);
-            }
-
-            let mut d_map: BTreeMap<String, Vec<ColumnInfo>> = BTreeMap::new();
-            for t in d_tables.iter().take(60) {
-                let cols = load_table_columns(
-                    &state,
-                    &dst.id,
-                    &d_db,
-                    d_schema.as_deref().unwrap_or(""),
-                    &t.name,
-                )
-                .await
-                .unwrap_or_default();
-                d_map.insert(t.name.clone(), cols);
-            }
-
-            Ok::<_, String>(compute_schema_diff(&s_map, &d_map))
+            Ok::<_, String>((rows, stmts))
         });
 
         cx.spawn(async move |this, cx| match task.await {
-            Ok(Ok((rows, sql))) => {
+            Ok(Ok((rows, stmts))) => {
                 let _ = this.update(cx, |v, cx| {
                     v.running = false;
+                    let sql = stmts.join("\n");
                     v.schema_diffs = rows;
+                    v.migration_statements = stmts;
                     v.migration_sql = SharedString::from(sql);
+                    v.status = Some((
+                        true,
+                        SharedString::from(format!(
+                            "Compared {} tables • {} DDL statement(s)",
+                            v.schema_diffs.len(),
+                            v.migration_statements.len()
+                        )),
+                    ));
                     cx.notify();
                 });
             }
             Ok(Err(err)) => {
                 let _ = this.update(cx, |v, cx| {
                     v.running = false;
-                    v.error = Some(SharedString::from(err));
+                    v.status = Some((false, SharedString::from(err)));
                     cx.notify();
                 });
             }
-            Err(err) => {
-                let _ = this.update(cx, |v, cx| {
-                    v.running = false;
-                    v.error = Some(SharedString::from(err.to_string()));
-                    cx.notify();
-                });
-            }
+            Err(_) => {}
         })
         .detach();
     }
@@ -226,61 +306,167 @@ impl DiffCompareView {
             self.connections.get(self.src_conn_idx).cloned(),
             self.connections.get(self.dst_conn_idx).cloned(),
         ) else {
-            self.error = Some(SharedString::from("Select both Source and Target connections"));
+            self.status = Some((false, SharedString::from("Select source and target connections")));
             cx.notify();
             return;
         };
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
         let src_db = self.src_db_input.read(cx).value().trim().to_string();
         let dst_db = self.dst_db_input.read(cx).value().trim().to_string();
         let src_tbl = self.src_table_input.read(cx).value().trim().to_string();
         let dst_tbl = self.dst_table_input.read(cx).value().trim().to_string();
-        if src_tbl.is_empty() || dst_tbl.is_empty() {
-            self.error = Some(SharedString::from("Enter both Source and Target table names"));
-            cx.notify();
-            return;
-        }
-        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let key_col_name = self.key_col_input.read(cx).value().trim().to_string();
+
         self.running = true;
-        self.error = None;
+        self.status = None;
         cx.notify();
 
         let task = Tokio::spawn(cx, async move {
-            {
-                let mut map = state.configs.write().await;
-                map.insert(src.id.clone(), src.clone());
-                map.insert(dst.id.clone(), dst.clone());
-            }
-            let s_db = if src_db.is_empty() { "main".to_string() } else { src_db };
-            let d_db = if dst_db.is_empty() { "main".to_string() } else { dst_db };
-
-            let s_res = execute_sql(
+            let src_res = execute_sql(
                 &state,
                 &src.id,
-                &s_db,
+                &src_db,
                 None,
-                &format!("SELECT * FROM \"{}\" LIMIT 5000;", src_tbl.replace('"', "\"\"")),
+                &format!("SELECT * FROM \"{src_tbl}\" LIMIT 5000;"),
                 None,
                 5000,
             )
             .await?;
-            let d_res = execute_sql(
+            let dst_res = execute_sql(
                 &state,
                 &dst.id,
-                &d_db,
+                &dst_db,
                 None,
-                &format!("SELECT * FROM \"{}\" LIMIT 5000;", dst_tbl.replace('"', "\"\"")),
+                &format!("SELECT * FROM \"{dst_tbl}\" LIMIT 5000;"),
                 None,
                 5000,
             )
             .await?;
 
-            Ok::<_, String>(compute_data_diff(&dst_tbl, &s_res.columns, &s_res.rows, &d_res.columns, &d_res.rows))
+            let key_idx = if key_col_name.is_empty() {
+                0
+            } else {
+                src_res
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&key_col_name))
+                    .unwrap_or(0)
+            };
+            let pk_col = src_res
+                .columns
+                .get(key_idx)
+                .cloned()
+                .unwrap_or_else(|| "id".to_string());
+
+            let key_of = |row: &[serde_json::Value]| -> String {
+                row.get(key_idx)
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Null => "NULL".to_string(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default()
+            };
+
+            let src_map: BTreeMap<String, &Vec<serde_json::Value>> =
+                src_res.rows.iter().map(|r| (key_of(r), r)).collect();
+            let dst_map: BTreeMap<String, &Vec<serde_json::Value>> =
+                dst_res.rows.iter().map(|r| (key_of(r), r)).collect();
+
+            let mut identical = 0usize;
+            let mut only_in_source = 0usize;
+            let mut only_in_target = 0usize;
+            let mut modified = 0usize;
+            let mut preview_rows = Vec::new();
+            let mut stmts = Vec::new();
+
+            for (k, srow) in &src_map {
+                match dst_map.get(k) {
+                    None => {
+                        only_in_source += 1;
+                        stmts.push(build_single_insert(&dst_tbl, &src_res.columns, srow));
+                        if preview_rows.len() < 80 {
+                            preview_rows.push((k.clone(), "INSERT", "Missing in target".to_string()));
+                        }
+                    }
+                    Some(drow) => {
+                        if *srow == *drow {
+                            identical += 1;
+                        } else {
+                            modified += 1;
+                            // Generate exact UPDATE statement for changed columns
+                            let mut sets = Vec::new();
+                            for (ci, col) in src_res.columns.iter().enumerate() {
+                                if ci == key_idx {
+                                    continue;
+                                }
+                                let sv = srow.get(ci);
+                                let dv = drow.get(ci);
+                                if sv != dv {
+                                    let lit = sql_literal(sv.unwrap_or(&serde_json::Value::Null));
+                                    sets.push(format!("\"{col}\" = {lit}"));
+                                }
+                            }
+                            if !sets.is_empty() {
+                                let pk_lit =
+                                    sql_literal(srow.get(key_idx).unwrap_or(&serde_json::Value::Null));
+                                stmts.push(format!(
+                                    "UPDATE \"{dst_tbl}\" SET {} WHERE \"{pk_col}\" = {pk_lit};",
+                                    sets.join(", ")
+                                ));
+                            }
+                            if preview_rows.len() < 80 {
+                                preview_rows.push((
+                                    k.clone(),
+                                    "UPDATE",
+                                    format!("{} column(s) differ", sets.len()),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (k, drow) in &dst_map {
+                if !src_map.contains_key(k) {
+                    only_in_target += 1;
+                    let pk_lit =
+                        sql_literal(drow.get(key_idx).unwrap_or(&serde_json::Value::Null));
+                    stmts.push(format!(
+                        "DELETE FROM \"{dst_tbl}\" WHERE \"{pk_col}\" = {pk_lit};"
+                    ));
+                    if preview_rows.len() < 80 {
+                        preview_rows.push((k.clone(), "DELETE", "Extra row in target".to_string()));
+                    }
+                }
+            }
+
+            let sync_sql = stmts.join("\n");
+            Ok::<_, String>(DataDiffSummary {
+                identical,
+                only_in_source,
+                only_in_target,
+                modified,
+                preview_rows,
+                sync_statements: stmts,
+                sync_sql,
+            })
         });
 
         cx.spawn(async move |this, cx| match task.await {
             Ok(Ok(summary)) => {
                 let _ = this.update(cx, |v, cx| {
                     v.running = false;
+                    v.status = Some((
+                        true,
+                        SharedString::from(format!(
+                            "Same: {} • +Insert: {} • ~Update: {} • -Delete: {}",
+                            summary.identical,
+                            summary.only_in_source,
+                            summary.modified,
+                            summary.only_in_target
+                        )),
+                    ));
                     v.data_diff = Some(summary);
                     cx.notify();
                 });
@@ -288,81 +474,117 @@ impl DiffCompareView {
             Ok(Err(err)) => {
                 let _ = this.update(cx, |v, cx| {
                     v.running = false;
-                    v.error = Some(SharedString::from(err));
+                    v.status = Some((false, SharedString::from(err)));
                     cx.notify();
                 });
             }
-            Err(err) => {
-                let _ = this.update(cx, |v, cx| {
-                    v.running = false;
-                    v.error = Some(SharedString::from(err.to_string()));
-                    cx.notify();
-                });
-            }
+            Err(_) => {}
         })
         .detach();
+    }
+
+    fn execute_on_target(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
+        let Some(dst) = self.connections.get(self.dst_conn_idx).cloned() else {
+            return;
+        };
+        let active_stmts: Vec<String> = statements
+            .into_iter()
+            .filter(|s| !s.trim().starts_with("--") && !s.trim().is_empty())
+            .collect();
+        if active_stmts.is_empty() {
+            return;
+        }
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let dst_db = self.dst_db_input.read(cx).value().trim().to_string();
+        self.applying = true;
+        cx.notify();
+
+        let task = Tokio::spawn(cx, async move {
+            execute_dml_statements(&state, &dst.id, &dst_db, None, &active_stmts).await
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(affected)) => {
+                let _ = this.update(cx, |v, cx| {
+                    v.applying = false;
+                    v.status = Some((
+                        true,
+                        SharedString::from(format!("Applied sync to target ({affected} rows affected)")),
+                    ));
+                    cx.notify();
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |v, cx| {
+                    v.applying = false;
+                    v.status = Some((false, SharedString::from(format!("Sync failed: {err}"))));
+                    cx.notify();
+                });
+            }
+            Err(_) => {}
+        })
+        .detach();
+    }
+}
+
+fn sql_literal(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => "NULL".to_string(),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "TRUE".to_string()
+            } else {
+                "FALSE".to_string()
+            }
+        }
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        other => format!("'{}'", other.to_string().replace('\'', "''")),
     }
 }
 
 impl Render for DiffCompareView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-
-        let conn_selector = |prefix: &'static str, selected: usize, is_src: bool| {
-            let mut row = h_flex().gap(px(4.0)).flex_wrap();
-            for (idx, c) in self.connections.iter().enumerate() {
-                let sel = idx == selected;
-                row = row.child(
-                    div()
-                        .id((prefix, idx))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(if sel { theme.accent } else { theme.bg_elevated })
-                        .text_xs()
-                        .text_color(if sel { rgb(0xffffff) } else { theme.text_primary })
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            if is_src {
-                                this.src_conn_idx = idx;
-                            } else {
-                                this.dst_conn_idx = idx;
-                            }
-                            cx.notify();
-                        }))
-                        .child(c.name.clone()),
-                );
-            }
-            row
-        };
+        let is_schema = self.mode == DiffMode::SchemaDiff;
+        let src_name = self
+            .connections
+            .get(self.src_conn_idx)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "None".to_string());
+        let dst_name = self
+            .connections
+            .get(self.dst_conn_idx)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "None".to_string());
+        let conn_len = self.connections.len().max(1);
 
         let header = h_flex()
+            .h(px(38.0))
             .px(px(12.0))
-            .py(px(8.0))
             .gap(px(8.0))
             .bg(theme.bg_header)
             .border_b_1()
             .border_color(theme.border)
-            .child(icon(DbxIcon::GitCompare, 14.0, theme.accent))
+            .child(icon(DbxIcon::Layers, 14.0, theme.accent))
             .child(
                 div()
-                    .id("mode-schema-diff")
-                    .px(px(10.0))
+                    .id("diff-mode-schema")
+                    .px(px(9.0))
                     .py(px(4.0))
-                    .rounded(px(5.0))
+                    .rounded(theme.r_sm())
+                    .text_xs()
                     .cursor_pointer()
-                    .bg(if self.mode == DiffMode::SchemaDiff {
+                    .bg(if is_schema {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_header
+                    })
+                    .text_color(if is_schema {
                         theme.accent
                     } else {
-                        theme.bg_elevated
+                        theme.text_secondary
                     })
-                    .text_xs()
-                    .text_color(if self.mode == DiffMode::SchemaDiff {
-                        rgb(0xffffff)
-                    } else {
-                        theme.text_primary
-                    })
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.mode = DiffMode::SchemaDiff;
                         cx.notify();
                     }))
@@ -370,441 +592,368 @@ impl Render for DiffCompareView {
             )
             .child(
                 div()
-                    .id("mode-data-cmp")
-                    .px(px(10.0))
+                    .id("diff-mode-data")
+                    .px(px(9.0))
                     .py(px(4.0))
-                    .rounded(px(5.0))
+                    .rounded(theme.r_sm())
+                    .text_xs()
                     .cursor_pointer()
-                    .bg(if self.mode == DiffMode::DataCompare {
+                    .bg(if !is_schema {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_header
+                    })
+                    .text_color(if !is_schema {
                         theme.accent
                     } else {
-                        theme.bg_elevated
+                        theme.text_secondary
                     })
-                    .text_xs()
-                    .text_color(if self.mode == DiffMode::DataCompare {
-                        rgb(0xffffff)
-                    } else {
-                        theme.text_primary
-                    })
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.mode = DiffMode::DataCompare;
                         cx.notify();
                     }))
                     .child("Data Compare"),
             )
             .child(div().flex_1())
+            .when_some(self.status.clone(), |el, (ok, msg)| {
+                el.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(theme.r_sm())
+                        .bg(if ok {
+                            theme.success_bg
+                        } else {
+                            theme.danger_bg
+                        })
+                        .text_xs()
+                        .text_color(if ok { theme.success } else { theme.danger })
+                        .child(msg),
+                )
+            })
             .child(
                 primary_button(
-                    "run-diff",
+                    "diff-run-btn",
                     if self.running {
                         "Comparing..."
-                    } else if self.mode == DiffMode::SchemaDiff {
-                        "Compare Schemas"
                     } else {
-                        "Compare Table Data"
+                        "Run Compare"
                     },
                     &theme,
                 )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                     if !this.running {
-                        match this.mode {
-                            DiffMode::SchemaDiff => this.run_schema_diff(cx),
-                            DiffMode::DataCompare => this.run_data_compare(cx),
+                        if this.mode == DiffMode::SchemaDiff {
+                            this.run_schema_diff(cx);
+                        } else {
+                            this.run_data_compare(cx);
                         }
                     }
                 })),
             );
 
-        let results: gpui::AnyElement = match self.mode {
-            DiffMode::SchemaDiff => {
-                let mig_sql = self.migration_sql.to_string();
-                v_flex()
-                    .gap(px(10.0))
-                    .children(self.schema_diffs.iter().map(|row| {
-                        let (bg, fg) = match row.kind {
-                            "ADDED" => (theme.success_bg, theme.success),
-                            "REMOVED" => (theme.danger_bg, theme.danger),
-                            "MODIFIED" => (theme.warning_bg, theme.warning),
-                            _ => (theme.bg_elevated, theme.text_muted),
-                        };
-                        h_flex()
-                            .p(px(8.0))
-                            .gap(px(10.0))
-                            .rounded(px(5.0))
-                            .bg(theme.bg_surface)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(bg)
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(fg)
-                                    .child(row.kind),
-                            )
-                            .child(
-                                div()
-                                    .w(px(180.0))
-                                    .text_xs()
-                                    .font_family("Menlo")
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(row.table.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(row.detail.clone()),
-                            )
-                    }))
-                    .when(!self.migration_sql.is_empty(), |el| {
-                        let open_sql = mig_sql.clone();
-                        el.child(
-                            v_flex()
-                                .gap(px(6.0))
-                                .p(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(theme.bg_surface)
-                                .border_1()
-                                .border_color(theme.border)
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .child("Generated Migration DDL"),
-                                        )
-                                        .child(
-                                            toolbar_button("open-mig-sql", "Open in SQL Editor", &theme)
-                                                .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                                    cx.emit(DiffViewEvent::OpenSqlInEditor {
-                                                        title: "Schema Migration".to_string(),
-                                                        sql: open_sql.clone(),
-                                                    });
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .p(px(8.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme.bg_editor)
-                                        .text_xs()
-                                        .font_family("Menlo")
-                                        .text_color(theme.text_primary)
-                                        .child(self.migration_sql.clone()),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
-            DiffMode::DataCompare => {
-                if let Some(diff) = &self.data_diff {
-                    let sync_sql = diff.sync_sql.clone();
-                    v_flex()
+        let config_bar = h_flex()
+            .p(px(10.0))
+            .gap(px(8.0))
+            .flex_wrap()
+            .bg(theme.bg_elevated)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .child(
+                toolbar_button("diff-src-conn", format!("Source: {src_name} ▾"), &theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.src_conn_idx = (this.src_conn_idx + 1) % conn_len;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(div().w(px(120.0)).child(self.src_db_input.clone()))
+            .child(div().text_xs().text_color(theme.text_muted).child("→"))
+            .child(
+                toolbar_button("diff-dst-conn", format!("Target: {dst_name} ▾"), &theme).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.dst_conn_idx = (this.dst_conn_idx + 1) % conn_len;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(div().w(px(120.0)).child(self.dst_db_input.clone()))
+            .when(!is_schema, |el| {
+                el.child(div().w(px(120.0)).child(self.src_table_input.clone()))
+                    .child(div().w(px(120.0)).child(self.dst_table_input.clone()))
+                    .child(div().w(px(130.0)).child(self.key_col_input.clone()))
+            });
+
+        let body: gpui::AnyElement = if is_schema {
+            let mut list = v_flex().p(px(12.0)).gap(px(4.0));
+            for (i, row) in self.schema_diffs.iter().enumerate() {
+                let bg = match row.kind {
+                    "ADDED" => theme.success_bg,
+                    "REMOVED" => theme.danger_bg,
+                    "MODIFIED" => theme.warning_bg,
+                    _ => theme.bg_surface,
+                };
+                list = list.child(
+                    h_flex()
+                        .id(("sdiff-row", i))
+                        .px(px(10.0))
+                        .py(px(6.0))
                         .gap(px(10.0))
+                        .rounded(theme.r_sm())
+                        .bg(bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(badge(row.kind, &theme))
                         .child(
-                            h_flex()
-                                .gap(px(8.0))
-                                .child(badge(format!("Identical: {}", diff.identical), &theme))
-                                .child(badge(format!("+ Source Only: {}", diff.only_in_source), &theme))
-                                .child(badge(format!("- Target Only: {}", diff.only_in_target), &theme))
-                                .child(badge(format!("~ Modified: {}", diff.modified), &theme))
-                                .child(div().flex_1())
-                                .when(!sync_sql.is_empty(), |el| {
-                                    el.child(
-                                        toolbar_button("open-sync-dml", "Open Sync SQL in Editor", &theme)
-                                            .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                            div()
+                                .w(px(180.0))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(row.table.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(row.detail.clone()),
+                        ),
+                );
+            }
+            let sql_clone = self.migration_sql.to_string();
+            let stmts_clone = self.migration_statements.clone();
+            v_flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    div()
+                        .id("sdiff-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .child(list),
+                )
+                .when(!self.migration_sql.is_empty(), |el| {
+                    let sql_copy = sql_clone.clone();
+                    el.child(
+                        v_flex()
+                            .h(px(170.0))
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.bg_editor)
+                            .child(
+                                h_flex()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .gap(px(6.0))
+                                    .bg(theme.bg_header)
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_secondary)
+                                            .child("Migration SQL"),
+                                    )
+                                    .child(
+                                        toolbar_button("sdiff-copy", "Copy SQL", &theme).on_click(
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    sql_copy.clone(),
+                                                ));
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        toolbar_button("sdiff-open", "Open in Editor", &theme)
+                                            .on_click(cx.listener(move |_, _, _, cx| {
                                                 cx.emit(DiffViewEvent::OpenSqlInEditor {
-                                                    title: "Data Sync DML".to_string(),
+                                                    title: "Schema Migration".to_string(),
+                                                    sql: sql_clone.clone(),
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        primary_button(
+                                            "sdiff-deploy",
+                                            if self.applying {
+                                                "Deploying..."
+                                            } else {
+                                                "Deploy to Target"
+                                            },
+                                            &theme,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                if !this.applying {
+                                                    this.execute_on_target(stmts_clone.clone(), cx);
+                                                }
+                                            },
+                                        )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sdiff-sql-scroll")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .p(px(10.0))
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(theme.text_primary)
+                                    .child(self.migration_sql.clone()),
+                            ),
+                    )
+                })
+                .into_any_element()
+        } else if let Some(summary) = self.data_diff.clone() {
+            let mut rows_box = v_flex().p(px(12.0)).gap(px(4.0));
+            for (i, (k, action, desc)) in summary.preview_rows.iter().enumerate() {
+                let bg = match *action {
+                    "INSERT" => theme.success_bg,
+                    "UPDATE" => theme.warning_bg,
+                    "DELETE" => theme.danger_bg,
+                    _ => theme.bg_surface,
+                };
+                rows_box = rows_box.child(
+                    h_flex()
+                        .id(("ddiff-row", i))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .gap(px(10.0))
+                        .rounded(theme.r_sm())
+                        .bg(bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(badge(*action, &theme))
+                        .child(
+                            div()
+                                .w(px(160.0))
+                                .text_xs()
+                                .font_family("Menlo")
+                                .text_color(theme.text_primary)
+                                .child(format!("key = {k}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(desc.clone()),
+                        ),
+                );
+            }
+            let sync_sql = summary.sync_sql.clone();
+            let sync_copy = summary.sync_sql.clone();
+            let sync_stmts = summary.sync_statements.clone();
+            v_flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    div()
+                        .id("ddiff-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .child(rows_box),
+                )
+                .when(!sync_sql.is_empty(), |el| {
+                    el.child(
+                        v_flex()
+                            .h(px(170.0))
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.bg_editor)
+                            .child(
+                                h_flex()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .gap(px(6.0))
+                                    .bg(theme.bg_header)
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_secondary)
+                                            .child(format!(
+                                                "Sync SQL ({} statements: INSERT + UPDATE + DELETE)",
+                                                sync_stmts.len()
+                                            )),
+                                    )
+                                    .child(
+                                        toolbar_button("ddiff-copy", "Copy SQL", &theme).on_click(
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    sync_copy.clone(),
+                                                ));
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        toolbar_button("ddiff-open", "Open in Editor", &theme)
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(DiffViewEvent::OpenSqlInEditor {
+                                                    title: "Data Sync SQL".to_string(),
                                                     sql: sync_sql.clone(),
                                                 });
                                             })),
                                     )
-                                }),
-                        )
-                        .children(diff.preview_rows.iter().take(100).map(|(pk, kind, detail)| {
-                            h_flex()
-                                .p(px(7.0))
-                                .gap(px(10.0))
-                                .rounded(px(4.0))
-                                .bg(theme.bg_surface)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .child(badge(*kind, &theme))
-                                .child(
-                                    div()
-                                        .w(px(120.0))
-                                        .text_xs()
-                                        .font_family("Menlo")
-                                        .text_color(theme.sql_identifier)
-                                        .child(format!("key={pk}")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .font_family("Menlo")
-                                        .text_color(theme.text_secondary)
-                                        .child(detail.clone()),
-                                )
-                        }))
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("Select Source and Target connections/tables above and click 'Compare Table Data'.")
-                        .into_any_element()
-                }
-            }
+                                    .child(
+                                        primary_button(
+                                            "ddiff-apply",
+                                            if self.applying {
+                                                "Syncing..."
+                                            } else {
+                                                "Execute Sync"
+                                            },
+                                            &theme,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                if !this.applying {
+                                                    this.execute_on_target(sync_stmts.clone(), cx);
+                                                }
+                                            },
+                                        )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("ddiff-sql-scroll")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .p(px(10.0))
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(theme.text_primary)
+                                    .child(summary.sync_sql),
+                            ),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child("Configure Source and Target above and click 'Run Compare'.")
+                .into_any_element()
         };
 
         v_flex()
             .size_full()
-            .bg(theme.bg_app)
+            .bg(theme.bg_surface)
             .child(header)
-            .child(
-                div()
-                    .id("diff-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p(px(18.0))
-                    .child(
-                        v_flex()
-                            .gap(px(14.0))
-                            .child(
-                                h_flex()
-                                    .gap(px(14.0))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .p(px(12.0))
-                                            .gap(px(8.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.bg_surface)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(theme.text_primary)
-                                                    .child("Source (Desired)"),
-                                            )
-                                            .child(conn_selector("diff-src-c", self.src_conn_idx, true))
-                                            .child(self.src_db_input.clone())
-                                            .when(self.mode == DiffMode::DataCompare, |el| {
-                                                el.child(self.src_table_input.clone())
-                                            }),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .p(px(12.0))
-                                            .gap(px(8.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.bg_surface)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(theme.text_primary)
-                                                    .child("Target (Current)"),
-                                            )
-                                            .child(conn_selector("diff-dst-c", self.dst_conn_idx, false))
-                                            .child(self.dst_db_input.clone())
-                                            .when(self.mode == DiffMode::DataCompare, |el| {
-                                                el.child(self.dst_table_input.clone())
-                                            }),
-                                    ),
-                            )
-                            .when_some(self.error.clone(), |el, err| {
-                                el.child(
-                                    div()
-                                        .p(px(10.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.danger_bg)
-                                        .text_xs()
-                                        .text_color(theme.danger)
-                                        .child(err),
-                                )
-                            })
-                            .child(results),
-                    ),
-            )
-    }
-}
-
-fn compute_schema_diff(
-    source: &BTreeMap<String, Vec<ColumnInfo>>,
-    target: &BTreeMap<String, Vec<ColumnInfo>>,
-) -> (Vec<TableSchemaDiffRow>, String) {
-    let mut all_tables: BTreeSet<&String> = BTreeSet::new();
-    all_tables.extend(source.keys());
-    all_tables.extend(target.keys());
-
-    let mut rows = Vec::new();
-    let mut sql = String::new();
-
-    for tbl in all_tables {
-        match (source.get(tbl), target.get(tbl)) {
-            (Some(s_cols), None) => {
-                rows.push(TableSchemaDiffRow {
-                    table: tbl.clone(),
-                    kind: "ADDED",
-                    detail: format!("Missing in target ({} columns)", s_cols.len()),
-                });
-                let defs = s_cols
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "  \"{}\" {}{}",
-                            c.name,
-                            c.data_type,
-                            if c.is_nullable { "" } else { " NOT NULL" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",\n");
-                sql.push_str(&format!("CREATE TABLE \"{tbl}\" (\n{defs}\n);\n\n"));
-            }
-            (None, Some(d_cols)) => {
-                rows.push(TableSchemaDiffRow {
-                    table: tbl.clone(),
-                    kind: "REMOVED",
-                    detail: format!("Exists only in target ({} columns)", d_cols.len()),
-                });
-                sql.push_str(&format!("-- DROP TABLE \"{tbl}\";\n"));
-            }
-            (Some(s_cols), Some(d_cols)) => {
-                let d_map: BTreeMap<&str, &ColumnInfo> =
-                    d_cols.iter().map(|c| (c.name.as_str(), c)).collect();
-                let mut changes = Vec::new();
-                for sc in s_cols {
-                    match d_map.get(sc.name.as_str()) {
-                        None => {
-                            changes.push(format!("+ {}", sc.name));
-                            sql.push_str(&format!(
-                                "ALTER TABLE \"{tbl}\" ADD COLUMN \"{}\" {};\n",
-                                sc.name, sc.data_type
-                            ));
-                        }
-                        Some(dc) if !dc.data_type.eq_ignore_ascii_case(&sc.data_type) => {
-                            changes.push(format!(
-                                "~ {} ({} → {})",
-                                sc.name, dc.data_type, sc.data_type
-                            ));
-                            sql.push_str(&format!(
-                                "-- Column type change: \"{tbl}\".\"{}\" {} -> {}\n",
-                                sc.name, dc.data_type, sc.data_type
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-                if changes.is_empty() {
-                    rows.push(TableSchemaDiffRow {
-                        table: tbl.clone(),
-                        kind: "SAME",
-                        detail: format!("{} columns identical", s_cols.len()),
-                    });
-                } else {
-                    rows.push(TableSchemaDiffRow {
-                        table: tbl.clone(),
-                        kind: "MODIFIED",
-                        detail: changes.join(", "),
-                    });
-                }
-            }
-            (None, None) => {}
-        }
-    }
-
-    (rows, sql)
-}
-
-fn compute_data_diff(
-    target_table: &str,
-    s_cols: &[String],
-    s_rows: &[Vec<serde_json::Value>],
-    _d_cols: &[String],
-    d_rows: &[Vec<serde_json::Value>],
-) -> DataDiffSummary {
-    let key_of = |row: &[serde_json::Value]| -> String {
-        row.first()
-            .map(|v| match v {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_default()
-    };
-
-    let s_map: BTreeMap<String, &Vec<serde_json::Value>> =
-        s_rows.iter().map(|r| (key_of(r), r)).collect();
-    let d_map: BTreeMap<String, &Vec<serde_json::Value>> =
-        d_rows.iter().map(|r| (key_of(r), r)).collect();
-
-    let mut keys: BTreeSet<&String> = BTreeSet::new();
-    keys.extend(s_map.keys());
-    keys.extend(d_map.keys());
-
-    let mut identical = 0;
-    let mut only_in_source = 0;
-    let mut only_in_target = 0;
-    let mut modified = 0;
-    let mut preview_rows = Vec::new();
-    let mut sync_sql = String::new();
-
-    for k in keys {
-        match (s_map.get(k), d_map.get(k)) {
-            (Some(sr), None) => {
-                only_in_source += 1;
-                preview_rows.push((k.clone(), "INSERT", format!("{sr:?}")));
-                sync_sql.push_str(&build_single_insert(target_table, s_cols, sr));
-                sync_sql.push('\n');
-            }
-            (None, Some(dr)) => {
-                only_in_target += 1;
-                preview_rows.push((k.clone(), "DELETE", format!("{dr:?}")));
-                if let Some(pk_col) = s_cols.first() {
-                    sync_sql.push_str(&format!(
-                        "DELETE FROM \"{}\" WHERE \"{}\" = '{}';\n",
-                        target_table.replace('"', "\"\""),
-                        pk_col.replace('"', "\"\""),
-                        k.replace('\'', "''")
-                    ));
-                }
-            }
-            (Some(sr), Some(dr)) => {
-                if sr == dr {
-                    identical += 1;
-                } else {
-                    modified += 1;
-                    preview_rows.push((k.clone(), "DIFF", format!("src={sr:?} vs dst={dr:?}")));
-                }
-            }
-            (None, None) => {}
-        }
-    }
-
-    DataDiffSummary {
-        identical,
-        only_in_source,
-        only_in_target,
-        modified,
-        preview_rows,
-        sync_sql,
+            .child(config_bar)
+            .child(body)
     }
 }

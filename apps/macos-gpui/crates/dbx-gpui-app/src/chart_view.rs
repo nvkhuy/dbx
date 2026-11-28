@@ -1,17 +1,26 @@
 use std::sync::Arc;
 
-use dbx_gpui_ui::{DbxIcon, DbxTheme, badge, h_flex, icon, v_flex};
+use dbx_gpui_ui::{DbxIcon, DbxTheme, badge, h_flex, icon, toolbar_button, v_flex};
 use dbx_types::types::QueryResult;
-use gpui::{Bounds, Context, PathBuilder, Pixels, Window, canvas, div, point, prelude::*, px, rgb};
+use gpui::{
+    Bounds, ClipboardItem, Context, PathBuilder, Pixels, SharedString, Window, canvas, div, point,
+    prelude::*, px, rgb,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChartKind {
     Bar,
     HorizontalBar,
     Line,
+    Pie,
 }
 
-/// Native GPU Query Results Chart Visualizer directly over zero-copy `Arc<QueryResult>`.
+const SERIES_COLORS: &[u32] = &[
+    0x3b82f6, 0x10b981, 0xf59e0b, 0xef4444, 0x8b5cf6, 0x06b6d4, 0xec4899, 0x84cc16,
+];
+
+/// Native GPU Query Results Chart Visualizer supporting Bar, Horizontal Bar, Line, and Pie charts
+/// plus SVG/CSV export directly over zero-copy `Arc<QueryResult>`.
 pub struct QueryChartView {
     theme: DbxTheme,
     result: Option<Arc<QueryResult>>,
@@ -38,7 +47,6 @@ impl QueryChartView {
 
     pub fn set_result(&mut self, result: Option<Arc<QueryResult>>, cx: &mut Context<Self>) {
         if let Some(res) = &result {
-            // Auto-detect best X (label) and Y (numeric) columns
             self.label_col = 0;
             self.value_col = res
                 .columns
@@ -57,6 +65,52 @@ impl QueryChartView {
         }
         self.result = result;
         cx.notify();
+    }
+
+    fn export_svg(points: &[(String, f64)], kind: ChartKind) -> String {
+        let w = 640.0;
+        let h = 320.0;
+        let max_v = points.iter().map(|(_, v)| *v).fold(0.0f64, f64::max).max(1.0);
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
+        );
+        match kind {
+            ChartKind::Pie => {
+                let sum: f64 = points.iter().map(|(_, v)| v.max(0.0)).sum::<f64>().max(1.0);
+                let cx = 180.0;
+                let cy = 160.0;
+                let r = 110.0;
+                let mut angle = -std::f64::consts::FRAC_PI_2;
+                for (i, (_, v)) in points.iter().take(16).enumerate() {
+                    let sweep = (v.max(0.0) / sum) * std::f64::consts::TAU;
+                    let x1 = cx + r * angle.cos();
+                    let y1 = cy + r * angle.sin();
+                    angle += sweep;
+                    let x2 = cx + r * angle.cos();
+                    let y2 = cy + r * angle.sin();
+                    let large = if sweep > std::f64::consts::PI { 1 } else { 0 };
+                    let color = SERIES_COLORS[i % SERIES_COLORS.len()];
+                    svg.push_str(&format!(
+                        "  <path d=\"M {cx:.1} {cy:.1} L {x1:.1} {y1:.1} A {r} {r} 0 {large} 1 {x2:.1} {y2:.1} Z\" fill=\"#{color:06x}\" />\n"
+                    ));
+                }
+            }
+            _ => {
+                let bar_w = ((w - 40.0) / points.len().max(1) as f64).max(4.0);
+                for (i, (_, v)) in points.iter().enumerate() {
+                    let bh = (v.max(0.0) / max_v) * (h - 60.0);
+                    let x = 20.0 + i as f64 * bar_w;
+                    let y = h - 30.0 - bh;
+                    let color = SERIES_COLORS[i % SERIES_COLORS.len()];
+                    svg.push_str(&format!(
+                        "  <rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{:.1}\" height=\"{bh:.1}\" fill=\"#{color:06x}\" />\n",
+                        (bar_w - 2.0).max(2.0)
+                    ));
+                }
+            }
+        }
+        svg.push_str("</svg>");
+        svg
     }
 }
 
@@ -80,14 +134,14 @@ impl Render for QueryChartView {
                 .bg(theme.bg_surface)
                 .text_xs()
                 .text_color(theme.text_muted)
-                .child("Run a SQL query to visualize numeric columns as Bar or Line charts.")
+                .child("Run a SQL query to visualize numeric columns as Bar, Line, or Pie charts.")
                 .into_any_element();
         };
 
         let points: Vec<(String, f64)> = res
             .rows
             .iter()
-            .take(40)
+            .take(200)
             .filter_map(|row| {
                 let lbl = row
                     .get(self.label_col)
@@ -118,157 +172,230 @@ impl Render for QueryChartView {
             sum_val / points.len() as f64
         };
 
-        // Column selector pills
-        let mut x_pills = h_flex().gap(px(4.0));
-        let mut y_pills = h_flex().gap(px(4.0));
-        for (idx, col) in res.columns.iter().take(8).enumerate() {
-            let is_x = idx == self.label_col;
-            let is_y = idx == self.value_col;
-            x_pills = x_pills.child(
-                div()
-                    .id(("chart-x", idx))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(if is_x { theme.accent } else { theme.bg_elevated })
-                    .text_xs()
-                    .text_color(if is_x { rgb(0xffffff) } else { theme.text_secondary })
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.label_col = idx;
-                        cx.notify();
-                    }))
-                    .child(col.clone()),
+        let svg_points = points.clone();
+        let chart_kind = self.kind;
+        let csv_points = points.clone();
+
+        let toolbar = h_flex()
+            .h(px(34.0))
+            .px(px(10.0))
+            .gap(px(6.0))
+            .bg(theme.bg_header)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(icon(DbxIcon::Activity, 13.0, theme.accent))
+            .children(
+                [
+                    (ChartKind::Bar, "Bar"),
+                    (ChartKind::HorizontalBar, "H-Bar"),
+                    (ChartKind::Line, "Line"),
+                    (ChartKind::Pie, "Pie"),
+                ]
+                .into_iter()
+                .map(|(k, lbl)| {
+                    let active = self.kind == k;
+                    div()
+                        .id(SharedString::from(format!("chart-kind-{lbl}")))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(theme.r_sm())
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if active {
+                            theme.bg_selected
+                        } else {
+                            theme.bg_header
+                        })
+                        .text_color(if active {
+                            theme.accent
+                        } else {
+                            theme.text_secondary
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.kind = k;
+                            cx.notify();
+                        }))
+                        .child(lbl)
+                }),
+            )
+            .child(div().flex_1())
+            .child(badge(format!("{} pts", points.len()), &theme))
+            .when(!points.is_empty(), |el| {
+                el.child(badge(
+                    format!("min {min_val:.1} • avg {avg_val:.1} • max {max_val:.1}"),
+                    &theme,
+                ))
+            })
+            .child(
+                toolbar_button("chart-export-svg", "Copy SVG", &theme).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        let svg = Self::export_svg(&svg_points, chart_kind);
+                        cx.write_to_clipboard(ClipboardItem::new_string(svg));
+                    },
+                )),
+            )
+            .child(
+                toolbar_button("chart-export-csv", "Copy CSV", &theme).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        let mut csv = String::from("label,value\n");
+                        for (l, v) in &csv_points {
+                            csv.push_str(&format!("\"{}\",{v}\n", l.replace('"', "\"\"")));
+                        }
+                        cx.write_to_clipboard(ClipboardItem::new_string(csv));
+                    },
+                )),
             );
-            y_pills = y_pills.child(
+
+        // Column selector bar (supports all columns, scrollable)
+        let mut col_bar = h_flex()
+            .px(px(10.0))
+            .py(px(5.0))
+            .gap(px(6.0))
+            .flex_wrap()
+            .bg(theme.bg_elevated)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .child(div().text_xs().text_color(theme.text_muted).child("X:"));
+
+        for (i, col) in res.columns.iter().enumerate() {
+            let active = self.label_col == i;
+            col_bar = col_bar.child(
                 div()
-                    .id(("chart-y", idx))
+                    .id(("chart-x-col", i))
                     .px(px(6.0))
                     .py(px(2.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(if is_y { theme.success } else { theme.bg_elevated })
+                    .rounded(theme.r_sm())
                     .text_xs()
-                    .text_color(if is_y { rgb(0x111111) } else { theme.text_secondary })
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.value_col = idx;
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_surface
+                    })
+                    .text_color(if active {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.label_col = i;
                         cx.notify();
                     }))
                     .child(col.clone()),
             );
         }
 
-        let kinds = [
-            (ChartKind::Bar, "Bar"),
-            (ChartKind::HorizontalBar, "H-Bar"),
-            (ChartKind::Line, "Line"),
-        ];
-        let mut kind_pills = h_flex().gap(px(4.0));
-        for (idx, (k, lbl)) in kinds.into_iter().enumerate() {
-            let sel = self.kind == k;
-            kind_pills = kind_pills.child(
+        col_bar = col_bar.child(div().pl(px(8.0)).text_xs().text_color(theme.text_muted).child("Y:"));
+        for (i, col) in res.columns.iter().enumerate() {
+            let active = self.value_col == i;
+            col_bar = col_bar.child(
                 div()
-                    .id(("chart-kind", idx))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .bg(if sel { theme.bg_selected } else { theme.bg_elevated })
+                    .id(("chart-y-col", i))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(theme.r_sm())
                     .text_xs()
-                    .text_color(theme.text_primary)
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.kind = k;
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent
+                    } else {
+                        theme.bg_surface
+                    })
+                    .text_color(if active {
+                        rgb(0xffffff)
+                    } else {
+                        theme.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.value_col = i;
                         cx.notify();
                     }))
-                    .child(lbl),
+                    .child(col.clone()),
             );
         }
 
-        let chart_body: gpui::AnyElement = if points.is_empty() {
+        let plot_body: gpui::AnyElement = if points.is_empty() {
             div()
-                .p(px(20.0))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_xs()
                 .text_color(theme.text_muted)
-                .child("Selected Y column has no numeric values. Pick a numeric column for Y above.")
+                .child("Selected Y column has no numeric values.")
                 .into_any_element()
         } else {
             match self.kind {
                 ChartKind::Bar => {
                     let mut bars = h_flex()
                         .flex_1()
-                        .w_full()
-                        .h_full()
+                        .p(px(16.0))
+                        .gap(px(4.0))
                         .items_end()
-                        .gap(px(6.0))
-                        .p(px(16.0));
-                    for (lbl, val) in &points {
-                        let frac = (*val / max_val).clamp(0.02, 1.0) as f32;
-                        let h_px = (frac * 180.0).max(4.0);
-                        let short_lbl: String = lbl.chars().take(10).collect();
+                        .overflow_hidden();
+                    for (idx, (lbl, val)) in points.iter().take(60).enumerate() {
+                        let ratio = ((*val).max(0.0) / max_val).clamp(0.03, 1.0) as f32;
+                        let color = rgb(SERIES_COLORS[idx % SERIES_COLORS.len()]);
                         bars = bars.child(
                             v_flex()
                                 .flex_1()
-                                .min_w(px(22.0))
+                                .h_full()
+                                .justify_end()
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .max_w(px(36.0))
+                                        .h(gpui::relative(ratio * 0.85))
+                                        .rounded_t(px(3.0))
+                                        .bg(color),
+                                )
+                                .child(
+                                    div()
                                         .text_xs()
                                         .text_color(theme.text_muted)
-                                        .child(format!("{val:.0}")),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .max_w(px(38.0))
-                                        .h(px(h_px))
-                                        .rounded_t(px(4.0))
-                                        .bg(theme.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.text_secondary)
-                                        .overflow_hidden()
-                                        .child(short_lbl),
+                                        .truncate()
+                                        .child(lbl.chars().take(8).collect::<String>()),
                                 ),
                         );
                     }
                     bars.into_any_element()
                 }
                 ChartKind::HorizontalBar => {
-                    let mut rows = v_flex().gap(px(6.0)).p(px(14.0));
-                    for (lbl, val) in points.iter().take(25) {
-                        let frac = (*val / max_val).clamp(0.02, 1.0) as f32;
-                        rows = rows.child(
+                    let mut list = v_flex().p(px(14.0)).gap(px(6.0));
+                    for (idx, (lbl, val)) in points.iter().take(60).enumerate() {
+                        let ratio = ((*val).max(0.0) / max_val).clamp(0.02, 1.0) as f32;
+                        let color = rgb(SERIES_COLORS[idx % SERIES_COLORS.len()]);
+                        list = list.child(
                             h_flex()
-                                .gap(px(10.0))
+                                .gap(px(8.0))
                                 .items_center()
                                 .child(
                                     div()
-                                        .w(px(140.0))
+                                        .w(px(130.0))
                                         .text_xs()
                                         .text_color(theme.text_secondary)
-                                        .overflow_hidden()
+                                        .truncate()
                                         .child(lbl.clone()),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
-                                        .h(px(16.0))
-                                        .rounded(px(4.0))
+                                        .h(px(14.0))
+                                        .rounded(px(3.0))
                                         .bg(theme.bg_elevated)
                                         .child(
                                             div()
                                                 .h_full()
-                                                .w(px(frac * 460.0))
-                                                .rounded(px(4.0))
-                                                .bg(theme.accent),
+                                                .w(gpui::relative(ratio))
+                                                .rounded(px(3.0))
+                                                .bg(color),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .w(px(72.0))
+                                        .w(px(70.0))
                                         .text_xs()
                                         .font_family("Menlo")
                                         .text_color(theme.text_primary)
@@ -277,54 +404,149 @@ impl Render for QueryChartView {
                         );
                     }
                     div()
-                        .id("hbar-scroll")
+                        .id("chart-hbar-scroll")
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .child(rows)
+                        .child(list)
                         .into_any_element()
                 }
                 ChartKind::Line => {
-                    let line_pts: Vec<f64> = points.iter().map(|(_, v)| *v).collect();
-                    let line_color = theme.accent;
-                    let grid_color = theme.border;
+                    let pts_for_canvas = points.clone();
+                    let stroke_color = theme.accent;
+                    let grid_color = theme.border_subtle;
                     canvas(
-                        move |_b, _w, _cx| {},
-                        move |bounds: Bounds<Pixels>, _, window, _cx| {
-                            let ox = f32::from(bounds.origin.x) + 24.0;
-                            let oy = f32::from(bounds.origin.y) + 18.0;
-                            let w = (f32::from(bounds.size.width) - 48.0).max(40.0);
-                            let h = (f32::from(bounds.size.height) - 36.0).max(40.0);
+                        move |_bounds, _window, _cx| (),
+                        move |bounds: Bounds<Pixels>, _, window, _| {
+                            if pts_for_canvas.len() < 2 {
+                                return;
+                            }
+                            let left = f32::from(bounds.origin.x) + 20.0;
+                            let top = f32::from(bounds.origin.y) + 20.0;
+                            let width = (f32::from(bounds.size.width) - 40.0).max(10.0);
+                            let height = (f32::from(bounds.size.height) - 40.0).max(10.0);
 
-                            // Horizontal baseline
-                            let mut axis = PathBuilder::stroke(px(1.0));
-                            axis.move_to(point(px(ox), px(oy + h)));
-                            axis.line_to(point(px(ox + w), px(oy + h)));
-                            if let Ok(p) = axis.build() {
-                                window.paint_path(p, grid_color);
+                            // Horizontal guide lines
+                            for step in 0..=4 {
+                                let y = top + height * (step as f32 / 4.0);
+                                let mut pb = PathBuilder::stroke(px(1.0));
+                                pb.move_to(point(px(left), px(y)));
+                                pb.line_to(point(px(left + width), px(y)));
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, grid_color);
+                                }
                             }
 
-                            if line_pts.len() >= 2 {
-                                let mut pb = PathBuilder::stroke(px(2.2));
-                                for (i, val) in line_pts.iter().enumerate() {
-                                    let x = ox + (i as f32 / (line_pts.len() - 1) as f32) * w;
-                                    let y = oy + h - ((*val / max_val).clamp(0.0, 1.0) as f32) * h;
-                                    if i == 0 {
-                                        pb.move_to(point(px(x), px(y)));
-                                    } else {
-                                        pb.line_to(point(px(x), px(y)));
-                                    }
+                            let mut pb = PathBuilder::stroke(px(2.5));
+                            let denom = (pts_for_canvas.len() - 1).max(1) as f32;
+                            for (i, (_, v)) in pts_for_canvas.iter().enumerate() {
+                                let x = left + (i as f32 / denom) * width;
+                                let ratio = ((*v).max(0.0) / max_val).clamp(0.0, 1.0) as f32;
+                                let y = top + height * (1.0 - ratio);
+                                if i == 0 {
+                                    pb.move_to(point(px(x), px(y)));
+                                } else {
+                                    pb.line_to(point(px(x), px(y)));
                                 }
-                                if let Ok(p) = pb.build() {
-                                    window.paint_path(p, line_color);
-                                }
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, stroke_color);
                             }
                         },
                     )
                     .flex_1()
                     .w_full()
-                    .h_full()
                     .into_any_element()
+                }
+                ChartKind::Pie => {
+                    let slices: Vec<(String, f64)> = points.iter().take(12).cloned().collect();
+                    let total: f64 = slices.iter().map(|(_, v)| v.max(0.0)).sum::<f64>().max(1.0);
+                    let slices_canvas = slices.clone();
+
+                    let pie_canvas = canvas(
+                        move |_bounds, _window, _cx| (),
+                        move |bounds: Bounds<Pixels>, _, window, _| {
+                            let cx_pt = f32::from(bounds.origin.x)
+                                + f32::from(bounds.size.width) * 0.5;
+                            let cy_pt = f32::from(bounds.origin.y)
+                                + f32::from(bounds.size.height) * 0.5;
+                            let r = (f32::from(bounds.size.width)
+                                .min(f32::from(bounds.size.height))
+                                * 0.42)
+                                .max(24.0);
+                            let mut start_angle = -std::f32::consts::FRAC_PI_2;
+                            for (i, (_, v)) in slices_canvas.iter().enumerate() {
+                                let sweep = ((v.max(0.0) / total) as f32) * std::f32::consts::TAU;
+                                if sweep <= 0.001 {
+                                    continue;
+                                }
+                                let steps = ((sweep * 24.0).ceil() as usize).clamp(4, 48);
+                                let mut pb = PathBuilder::fill();
+                                pb.move_to(point(px(cx_pt), px(cy_pt)));
+                                for s in 0..=steps {
+                                    let a = start_angle + sweep * (s as f32 / steps as f32);
+                                    pb.line_to(point(px(cx_pt + r * a.cos()), px(cy_pt + r * a.sin())));
+                                }
+                                pb.close();
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(
+                                        path,
+                                        rgb(SERIES_COLORS[i % SERIES_COLORS.len()]),
+                                    );
+                                }
+                                start_angle += sweep;
+                            }
+                        },
+                    )
+                    .flex_1()
+                    .h_full();
+
+                    let mut legend = v_flex()
+                        .id("chart-pie-legend")
+                        .w(px(230.0))
+                        .p(px(12.0))
+                        .gap(px(5.0))
+                        .overflow_y_scroll()
+                        .border_l_1()
+                        .border_color(theme.border_subtle);
+                    for (i, (lbl, v)) in slices.iter().enumerate() {
+                        let pct = (v.max(0.0) / total) * 100.0;
+                        legend = legend.child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(10.0))
+                                        .h(px(10.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(SERIES_COLORS[i % SERIES_COLORS.len()])),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .truncate()
+                                        .child(lbl.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(theme.text_muted)
+                                        .child(format!("{pct:.1}%")),
+                                ),
+                        );
+                    }
+
+                    h_flex()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .items_stretch()
+                        .child(pie_canvas)
+                        .child(legend)
+                        .into_any_element()
                 }
             }
         };
@@ -332,29 +554,9 @@ impl Render for QueryChartView {
         v_flex()
             .size_full()
             .bg(theme.bg_surface)
-            .child(
-                h_flex()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .gap(px(10.0))
-                    .bg(theme.bg_header)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(icon(DbxIcon::BarChart, 13.0, theme.accent))
-                    .child(kind_pills)
-                    .child(div().text_xs().text_color(theme.text_muted).child("X:"))
-                    .child(x_pills)
-                    .child(div().text_xs().text_color(theme.text_muted).child("Y:"))
-                    .child(y_pills)
-                    .child(div().flex_1())
-                    .when(!points.is_empty(), |el| {
-                        el.child(badge(
-                            format!("min {min_val:.0} • avg {avg_val:.1} • max {max_val:.0}"),
-                            &theme,
-                        ))
-                    }),
-            )
-            .child(v_flex().flex_1().min_h(px(0.0)).w_full().child(chart_body))
+            .child(toolbar)
+            .child(col_bar)
+            .child(plot_body)
             .into_any_element()
     }
 }

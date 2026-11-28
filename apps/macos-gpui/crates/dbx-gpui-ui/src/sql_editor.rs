@@ -1,26 +1,42 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, SharedString, StyledText, Subscription, Window, div, prelude::*, px,
+    MouseButton, Pixels, Point, SharedString, StyledText, Subscription, Window, div, prelude::*,
+    px,
 };
+use regex::RegexBuilder;
 
 use crate::{
-    DbxIcon, DbxTheme, TextFieldEvent, TextFieldView, badge, h_flex, icon,
-    sql_syntax::{SQL_FUNCTIONS, SQL_KEYWORDS, format_sql, fuzzy_score, highlight_sql_line},
+    DbxIcon, DbxTheme, SqlDialect, TextFieldEvent, TextFieldView, badge, h_flex, icon,
+    sql_syntax::{
+        SQL_FUNCTIONS, SQL_KEYWORDS, compress_sql, format_sql_with_options, fuzzy_score,
+        highlight_sql_lines, recase_sql_keywords, toggle_block_comment, toggle_line_comments,
+    },
     toolbar_button, v_flex,
 };
 
-const MAX_UNDO_HISTORY: usize = 100;
+const MAX_UNDO_HISTORY: usize = 128;
 
 #[derive(Clone, Debug)]
 pub enum SqlEditorEvent {
-    /// Execute statement at cursor (Cmd+Enter).
+    /// Execute selected text or statement at cursor (`Mod+Enter`).
     RunAtCursor,
-    /// Execute full script (Shift+Cmd+Enter).
+    /// Execute full script (`Alt+X`).
     RunAll,
-    /// Save current SQL snippet (Cmd+S).
+    /// Execute SQL into a new pinned result run (`Mod+\`).
+    RunInNewResultTab,
+    /// Execute a specific statement from the Run Statement gutter.
+    RunStatement(String),
+    /// Run EXPLAIN on statement at cursor (`Mod+E`).
+    Explain,
+    /// Save current SQL (`Mod+S`).
     SaveSql,
+    /// Right-click context menu requested at window coordinates.
+    ContextMenu(Point<Pixels>),
+    /// Bookmarks changed (1-based line numbers).
+    BookmarksChanged(Vec<usize>),
     Changed,
 }
 
@@ -30,6 +46,7 @@ pub enum CompletionKind {
     Column,
     Keyword,
     Function,
+    Snippet,
 }
 
 impl CompletionKind {
@@ -39,6 +56,7 @@ impl CompletionKind {
             Self::Column => "COL",
             Self::Keyword => "KW",
             Self::Function => "FN",
+            Self::Snippet => "SNP",
         }
     }
 }
@@ -50,34 +68,59 @@ pub struct CompletionItem {
     pub kind: CompletionKind,
 }
 
-/// Interactive multi-line native GPUI SQL editor with:
-/// - GPU-accelerated SQL syntax highlighting (`StyledText::with_highlights`)
-/// - Schema-aware autocomplete popup (`Ctrl+Space` or auto-triggered)
-/// - Undo / Redo stack (`Cmd+Z` / `Shift+Cmd+Z`)
-/// - Inline Find bar (`Cmd+F` with match count and Next/Prev jump)
-/// - Native SQL Formatter (`Shift+Cmd+F`)
-/// - Click-to-place cursor on any line
+/// Interactive multi-line native GPUI SQL editor matching `V1_UI_UX_SPECIFICATION.md` §9.2:
+/// - Multi-line stateful dialect syntax highlighting (`Postgres`, `MySQL`, `SQLite`, `SQL Server`, `ClickHouse`, `Elasticsearch`, `MongoShell`)
+/// - Full range selection, word navigation, double/triple click, line ops, comment toggles
+/// - Run Statement gutter, Bookmarks gutter (`Mod+F2`/`F2`/`Shift+F2`), Line Numbers toggle
+/// - Schema-aware autocomplete (`Alt+/` or `Ctrl+Space` or auto-trigger) + user snippets
+/// - Find & Replace (`Mod+F` / `Mod+R`: Case Sensitive, Whole Word, Regex, Replace / Replace All)
+/// - Go-to-Line (`Mod+Alt+G` / `Mod+G`), SQL Format / Compress / Keyword Case (`a`/`A`), Intentions (`Shift+Mod+Enter`)
 pub struct SqlEditorView {
     theme: DbxTheme,
     focus_handle: FocusHandle,
     text: String,
+    anchor: usize,
     cursor: usize,
-    select_all: bool,
+
+    // Editor display & dialect settings
+    dialect: SqlDialect,
+    font_family: SharedString,
+    font_size_px: f32,
+    show_line_numbers: bool,
+    show_run_gutter: bool,
+    word_wrap: bool,
+    uppercase_keywords: bool,
+    indent_spaces: u8,
+
+    // Bookmarks (1-based line numbers)
+    bookmarks: BTreeSet<usize>,
 
     // Undo / Redo history
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
 
-    // Inline Find bar (`Cmd+F`)
+    // Find & Replace (`Mod+F` / `Mod+R`)
     find_open: bool,
+    replace_open: bool,
+    find_case_sensitive: bool,
+    find_whole_word: bool,
+    find_regex: bool,
     find_input: Entity<TextFieldView>,
+    replace_input: Entity<TextFieldView>,
     _find_sub: Subscription,
-    find_matches: Vec<usize>,
+    _replace_sub: Subscription,
+    find_matches: Vec<Range<usize>>,
     find_index: usize,
 
-    // Schema completion catalog
+    // Go-to-Line (`Mod+Alt+G` / `Mod+G`)
+    goto_open: bool,
+    goto_input: Entity<TextFieldView>,
+    _goto_sub: Subscription,
+
+    // Schema completion catalog + user snippets
     table_names: Vec<String>,
     table_columns: HashMap<String, Vec<(String, String)>>,
+    snippets: Vec<(String, String, String)>, // (prefix, label, body)
 
     // Autocomplete popup state
     completions: Vec<CompletionItem>,
@@ -102,6 +145,15 @@ impl SqlEditorView {
             TextFieldView::new("sql-find-input", "Find in SQL (Enter for next)...", theme, cx)
                 .with_monospace(true)
         });
+        let replace_input = cx.new(|cx| {
+            TextFieldView::new("sql-replace-input", "Replace with...", theme, cx)
+                .with_monospace(true)
+        });
+        let goto_input = cx.new(|cx| {
+            TextFieldView::new("sql-goto-input", "Line number...", theme, cx)
+                .with_monospace(true)
+        });
+
         let _find_sub = cx.subscribe(&find_input, |this, _f, ev: &TextFieldEvent, cx| match ev {
             TextFieldEvent::Changed(q) => {
                 this.recompute_find_matches(q);
@@ -113,25 +165,73 @@ impl SqlEditorView {
             }
             TextFieldEvent::Cancel => {
                 this.find_open = false;
+                this.replace_open = false;
                 cx.notify();
             }
+        });
+
+        let _replace_sub =
+            cx.subscribe(&replace_input, |this, _r, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Submit(_) => {
+                    this.replace_current_match(cx);
+                }
+                TextFieldEvent::Cancel => {
+                    this.find_open = false;
+                    this.replace_open = false;
+                    cx.notify();
+                }
+                TextFieldEvent::Changed(_) => {}
+            });
+
+        let _goto_sub = cx.subscribe(&goto_input, |this, _g, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Submit(val) => {
+                if let Ok(line_num) = val.trim().parse::<usize>() {
+                    this.jump_to_line(line_num.max(1), cx);
+                }
+                this.goto_open = false;
+                cx.notify();
+            }
+            TextFieldEvent::Cancel => {
+                this.goto_open = false;
+                cx.notify();
+            }
+            TextFieldEvent::Changed(_) => {}
         });
 
         Self {
             theme,
             focus_handle: cx.focus_handle(),
             text,
+            anchor: cursor,
             cursor,
-            select_all: false,
+            dialect: SqlDialect::Generic,
+            font_family: SharedString::from("Menlo"),
+            font_size_px: 13.0,
+            show_line_numbers: true,
+            show_run_gutter: true,
+            word_wrap: false,
+            uppercase_keywords: true,
+            indent_spaces: 2,
+            bookmarks: BTreeSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             find_open: false,
+            replace_open: false,
+            find_case_sensitive: false,
+            find_whole_word: false,
+            find_regex: false,
             find_input,
+            replace_input,
             _find_sub,
+            _replace_sub,
             find_matches: Vec::new(),
             find_index: 0,
+            goto_open: false,
+            goto_input,
+            _goto_sub,
             table_names: Vec::new(),
             table_columns: HashMap::new(),
+            snippets: Vec::new(),
             completions: Vec::new(),
             completion_index: 0,
             completion_open: false,
@@ -141,7 +241,48 @@ impl SqlEditorView {
     pub fn set_theme(&mut self, theme: DbxTheme, cx: &mut Context<Self>) {
         self.theme = theme;
         self.find_input.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.replace_input.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.goto_input.update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
+    }
+
+    pub fn set_dialect(&mut self, dialect: SqlDialect, cx: &mut Context<Self>) {
+        self.dialect = dialect;
+        cx.notify();
+    }
+
+    pub fn apply_editor_options(
+        &mut self,
+        font_family: &str,
+        font_size_px: f32,
+        show_line_numbers: bool,
+        word_wrap: bool,
+        uppercase_keywords: bool,
+        indent_spaces: u8,
+        cx: &mut Context<Self>,
+    ) {
+        if !font_family.trim().is_empty() {
+            self.font_family = SharedString::from(font_family.trim().to_string());
+        }
+        self.font_size_px = font_size_px.clamp(10.0, 24.0);
+        self.show_line_numbers = show_line_numbers;
+        self.word_wrap = word_wrap;
+        self.uppercase_keywords = uppercase_keywords;
+        self.indent_spaces = indent_spaces.clamp(1, 8);
+        cx.notify();
+    }
+
+    pub fn set_snippets(&mut self, snippets: Vec<(String, String, String)>) {
+        self.snippets = snippets;
+    }
+
+    pub fn toggle_word_wrap(&mut self, cx: &mut Context<Self>) {
+        self.word_wrap = !self.word_wrap;
+        cx.notify();
+    }
+
+    pub fn word_wrap(&self) -> bool {
+        self.word_wrap
     }
 
     pub fn text(&self) -> &str {
@@ -152,33 +293,218 @@ impl SqlEditorView {
         self.cursor
     }
 
+    pub fn selected_range(&self) -> Range<usize> {
+        let a = self.anchor.min(self.text.len());
+        let b = self.cursor.min(self.text.len());
+        if a <= b { a..b } else { b..a }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        let r = self.selected_range();
+        r.start != r.end
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let r = self.selected_range();
+        if r.start < r.end && self.text.is_char_boundary(r.start) && self.text.is_char_boundary(r.end)
+        {
+            Some(&self.text[r])
+        } else {
+            None
+        }
+    }
+
+    pub fn bookmarks(&self) -> Vec<(usize, String)> {
+        let lines: Vec<&str> = self.text.split('\n').collect();
+        self.bookmarks
+            .iter()
+            .filter_map(|&line_no| {
+                let text = lines.get(line_no.saturating_sub(1))?;
+                Some((line_no, text.trim().to_string()))
+            })
+            .collect()
+    }
+
+    pub fn toggle_bookmark_on_line(&mut self, line_no: usize, cx: &mut Context<Self>) {
+        if line_no == 0 {
+            return;
+        }
+        if !self.bookmarks.remove(&line_no) {
+            self.bookmarks.insert(line_no);
+        }
+        let list: Vec<usize> = self.bookmarks.iter().copied().collect();
+        cx.emit(SqlEditorEvent::BookmarksChanged(list));
+        cx.notify();
+    }
+
+    pub fn jump_to_line(&mut self, line_no: usize, cx: &mut Context<Self>) {
+        let target_idx = line_no.saturating_sub(1);
+        let mut offset = 0usize;
+        for (idx, seg) in self.text.split('\n').enumerate() {
+            if idx == target_idx {
+                self.cursor = offset;
+                self.anchor = offset;
+                cx.notify();
+                return;
+            }
+            offset += seg.len() + 1;
+        }
+        self.cursor = self.text.len();
+        self.anchor = self.cursor;
+        cx.notify();
+    }
+
     pub fn set_text(&mut self, sql: impl Into<String>, cx: &mut Context<Self>) {
         self.push_undo();
         self.text = sql.into();
         self.cursor = self.text.len();
-        self.select_all = false;
+        self.anchor = self.cursor;
         self.completion_open = false;
         cx.notify();
     }
 
+    pub fn insert_at_cursor(&mut self, snippet: &str, cx: &mut Context<Self>) {
+        self.insert_str(snippet);
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
     pub fn format_current_sql(&mut self, cx: &mut Context<Self>) {
-        let formatted = format_sql(&self.text);
+        let formatted = format_sql_with_options(
+            &self.text,
+            self.uppercase_keywords,
+            self.indent_spaces,
+        );
         if formatted != self.text {
             self.push_undo();
             self.text = formatted;
             self.cursor = self.text.len();
-            self.select_all = false;
+            self.anchor = self.cursor;
             self.completion_open = false;
             cx.emit(SqlEditorEvent::Changed);
             cx.notify();
         }
     }
 
+    pub fn compress_current_sql(&mut self, cx: &mut Context<Self>) {
+        let compressed = compress_sql(&self.text);
+        if compressed != self.text {
+            self.push_undo();
+            self.text = compressed;
+            self.cursor = self.text.len();
+            self.anchor = self.cursor;
+            cx.emit(SqlEditorEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    pub fn recase_keywords(&mut self, uppercase: bool, cx: &mut Context<Self>) {
+        self.uppercase_keywords = uppercase;
+        let recased = recase_sql_keywords(&self.text, uppercase);
+        if recased != self.text {
+            self.push_undo();
+            self.text = recased;
+            self.cursor = self.cursor.min(self.text.len());
+            self.anchor = self.cursor;
+            cx.emit(SqlEditorEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_line_comment(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        let range = self.selected_range();
+        let (next, new_range) = toggle_line_comments(&self.text, range);
+        self.text = next;
+        self.anchor = new_range.start;
+        self.cursor = new_range.end;
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn toggle_block_comment_action(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        let range = self.selected_range();
+        let (next, new_range) = toggle_block_comment(&self.text, range);
+        self.text = next;
+        self.anchor = new_range.start;
+        self.cursor = new_range.end;
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn expand_select_star(&mut self, cx: &mut Context<Self>) -> bool {
+        let from_table = self.detect_first_from_table();
+        let Some(table) = from_table else {
+            return false;
+        };
+        let Some(cols) = self.table_columns.get(&table.to_ascii_lowercase()) else {
+            return false;
+        };
+        if cols.is_empty() {
+            return false;
+        }
+        let col_list = cols
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(star_pos) = self.text.find('*') {
+            self.push_undo();
+            self.text.replace_range(star_pos..star_pos + 1, &col_list);
+            self.cursor = star_pos + col_list.len();
+            self.anchor = self.cursor;
+            cx.emit(SqlEditorEvent::Changed);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn detect_first_from_table(&self) -> Option<String> {
+        let tokens: Vec<&str> = self
+            .text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for w in tokens.windows(2) {
+            if w[0].eq_ignore_ascii_case("FROM") {
+                return Some(w[1].to_string());
+            }
+        }
+        None
+    }
+
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_open = false;
         self.find_open = true;
-        self.find_input.update(cx, |f, cx| f.focus(window, cx));
+        if let Some(sel) = self.selected_text().filter(|s| !s.contains('\n')).map(str::to_string) {
+            self.find_input.update(cx, |f, cx| f.set_value(sel, cx));
+        }
+        self.find_input.update(cx, |f, cx| {
+            f.focus(window, cx);
+            f.select_all_text(cx);
+        });
         let query = self.find_input.read(cx).value().to_string();
         self.recompute_find_matches(&query);
+        cx.notify();
+    }
+
+    pub fn open_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_open = true;
+        self.open_find(window, cx);
+    }
+
+    pub fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.replace_open = false;
+        self.goto_open = true;
+        let cur_line = self.current_line_number();
+        self.goto_input.update(cx, |g, cx| {
+            g.set_value(cur_line.to_string(), cx);
+            g.focus(window, cx);
+            g.select_all_text(cx);
+        });
         cx.notify();
     }
 
@@ -197,7 +523,22 @@ impl SqlEditorView {
         cx.notify();
     }
 
+    fn current_line_number(&self) -> usize {
+        self.text[..self.cursor.min(self.text.len())]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1
+    }
+
     fn push_undo(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(s, _)| s == &self.text)
+        {
+            return;
+        }
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
@@ -210,7 +551,7 @@ impl SqlEditorView {
             self.redo_stack.push((self.text.clone(), self.cursor));
             self.text = prev_text;
             self.cursor = prev_cursor.min(self.text.len());
-            self.select_all = false;
+            self.anchor = self.cursor;
             self.completion_open = false;
             cx.emit(SqlEditorEvent::Changed);
             cx.notify();
@@ -222,7 +563,7 @@ impl SqlEditorView {
             self.undo_stack.push((self.text.clone(), self.cursor));
             self.text = next_text;
             self.cursor = next_cursor.min(self.text.len());
-            self.select_all = false;
+            self.anchor = self.cursor;
             self.completion_open = false;
             cx.emit(SqlEditorEvent::Changed);
             cx.notify();
@@ -232,23 +573,37 @@ impl SqlEditorView {
     fn recompute_find_matches(&mut self, query: &str) {
         self.find_matches.clear();
         self.find_index = 0;
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
+        if query.is_empty() {
             return;
         }
-        let hay = self.text.to_ascii_lowercase();
-        let mut start = 0;
-        while let Some(rel) = hay[start..].find(&q) {
-            let pos = start + rel;
-            self.find_matches.push(pos);
-            start = pos + q.len().max(1);
+        let pattern = if self.find_regex {
+            query.to_string()
+        } else {
+            regex::escape(query)
+        };
+        let pattern = if self.find_whole_word {
+            format!(r"\b(?:{pattern})\b")
+        } else {
+            pattern
+        };
+        let Ok(re) = RegexBuilder::new(&pattern)
+            .case_insensitive(!self.find_case_sensitive)
+            .build()
+        else {
+            return;
+        };
+        for m in re.find_iter(&self.text).take(1000) {
+            if m.start() < m.end() {
+                self.find_matches.push(m.start()..m.end());
+            }
         }
     }
 
     fn jump_to_current_match(&mut self) {
-        if let Some(&pos) = self.find_matches.get(self.find_index) {
-            if self.text.is_char_boundary(pos) {
-                self.cursor = pos;
+        if let Some(range) = self.find_matches.get(self.find_index).cloned() {
+            if self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end) {
+                self.anchor = range.start;
+                self.cursor = range.end;
             }
         }
     }
@@ -273,6 +628,40 @@ impl SqlEditorView {
         }
     }
 
+    fn replace_current_match(&mut self, cx: &mut Context<Self>) {
+        let Some(range) = self.find_matches.get(self.find_index).cloned() else {
+            return;
+        };
+        let replacement = self.replace_input.read(cx).value().to_string();
+        self.push_undo();
+        self.text.replace_range(range.clone(), &replacement);
+        self.cursor = range.start + replacement.len();
+        self.anchor = self.cursor;
+        let query = self.find_input.read(cx).value().to_string();
+        self.recompute_find_matches(&query);
+        self.jump_to_current_match();
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
+    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let replacement = self.replace_input.read(cx).value().to_string();
+        self.recompute_find_matches(&query);
+        if self.find_matches.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for range in self.find_matches.iter().rev() {
+            self.text.replace_range(range.clone(), &replacement);
+        }
+        self.cursor = self.cursor.min(self.text.len());
+        self.anchor = self.cursor;
+        self.recompute_find_matches(&query);
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
     fn prev_char_boundary(&self, pos: usize) -> usize {
         if pos == 0 {
             return 0;
@@ -295,15 +684,160 @@ impl SqlEditorView {
         p
     }
 
+    fn prev_word_boundary(&self, pos: usize) -> usize {
+        let mut p = self.prev_char_boundary(pos);
+        while p > 0 {
+            let ch = self.text[p..].chars().next().unwrap_or(' ');
+            if ch.is_alphanumeric() || ch == '_' {
+                break;
+            }
+            p = self.prev_char_boundary(p);
+        }
+        while p > 0 {
+            let prev = self.prev_char_boundary(p);
+            let ch = self.text[prev..].chars().next().unwrap_or(' ');
+            if !(ch.is_alphanumeric() || ch == '_') {
+                break;
+            }
+            p = prev;
+        }
+        p
+    }
+
+    fn next_word_boundary(&self, pos: usize) -> usize {
+        let len = self.text.len();
+        let mut p = pos;
+        while p < len {
+            let ch = self.text[p..].chars().next().unwrap_or(' ');
+            if ch.is_alphanumeric() || ch == '_' {
+                break;
+            }
+            p = self.next_char_boundary(p);
+        }
+        while p < len {
+            let ch = self.text[p..].chars().next().unwrap_or(' ');
+            if !(ch.is_alphanumeric() || ch == '_') {
+                break;
+            }
+            p = self.next_char_boundary(p);
+        }
+        p
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let range = self.selected_range();
+        if range.start == range.end {
+            return false;
+        }
+        self.text.drain(range.clone());
+        self.cursor = range.start;
+        self.anchor = range.start;
+        true
+    }
+
     fn insert_str(&mut self, s: &str) {
         self.push_undo();
-        if self.select_all {
-            self.text.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        }
+        self.delete_selection();
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
+        self.anchor = self.cursor;
+    }
+
+    fn move_cursor(&mut self, pos: usize, keep_anchor: bool) {
+        self.cursor = pos.min(self.text.len());
+        if !keep_anchor {
+            self.anchor = self.cursor;
+        }
+    }
+
+    fn current_line_bounds(&self) -> (usize, usize) {
+        let c = self.cursor.min(self.text.len());
+        let start = self.text[..c].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let end = self.text[c..].find('\n').map(|off| c + off).unwrap_or(self.text.len());
+        (start, end)
+    }
+
+    fn duplicate_current_line(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        let (start, end) = self.current_line_bounds();
+        let line = self.text[start..end].to_string();
+        self.text.insert_str(end, &format!("\n{line}"));
+        self.cursor = end + 1 + line.len();
+        self.anchor = self.cursor;
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
+    fn delete_current_line(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        let (start, end) = self.current_line_bounds();
+        let drain_end = if end < self.text.len() { end + 1 } else { end };
+        let drain_start = if drain_end == end && start > 0 { start - 1 } else { start };
+        self.text.drain(drain_start..drain_end);
+        self.cursor = drain_start.min(self.text.len());
+        self.anchor = self.cursor;
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
+    fn join_with_next_line(&mut self, cx: &mut Context<Self>) {
+        let (_, end) = self.current_line_bounds();
+        if end >= self.text.len() {
+            return;
+        }
+        self.push_undo();
+        let next_start = end + 1;
+        let next_non_ws = self.text[next_start..]
+            .find(|c: char| !c.is_whitespace() || c == '\n')
+            .map(|off| next_start + off)
+            .unwrap_or(self.text.len());
+        self.text.replace_range(end..next_non_ws, " ");
+        self.cursor = end + 1;
+        self.anchor = self.cursor;
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
+    }
+
+    fn move_current_line(&mut self, up: bool, cx: &mut Context<Self>) {
+        let mut lines: Vec<String> = self.text.split('\n').map(str::to_string).collect();
+        let cur_idx = self.current_line_number().saturating_sub(1);
+        if up {
+            if cur_idx == 0 || cur_idx >= lines.len() {
+                return;
+            }
+            self.push_undo();
+            lines.swap(cur_idx - 1, cur_idx);
+            self.text = lines.join("\n");
+            self.jump_to_line(cur_idx, cx);
+        } else {
+            if cur_idx + 1 >= lines.len() {
+                return;
+            }
+            self.push_undo();
+            lines.swap(cur_idx, cur_idx + 1);
+            self.text = lines.join("\n");
+            self.jump_to_line(cur_idx + 2, cx);
+        }
+        cx.emit(SqlEditorEvent::Changed);
+    }
+
+    fn transform_selection_case(&mut self, uppercase: bool, cx: &mut Context<Self>) {
+        let range = self.selected_range();
+        if range.start == range.end {
+            return;
+        }
+        self.push_undo();
+        let transformed = if uppercase {
+            self.text[range.clone()].to_uppercase()
+        } else {
+            self.text[range.clone()].to_lowercase()
+        };
+        let len = transformed.len();
+        self.text.replace_range(range.clone(), &transformed);
+        self.anchor = range.start;
+        self.cursor = range.start + len;
+        cx.emit(SqlEditorEvent::Changed);
+        cx.notify();
     }
 
     fn current_completion_context(&self) -> (usize, Option<String>, String) {
@@ -395,6 +929,18 @@ impl SqlEditorView {
                 }
             }
         } else {
+            for (snp_prefix, snp_label, _body) in &self.snippets {
+                if let Some(s) = fuzzy_score(&prefix, snp_prefix) {
+                    scored.push((
+                        s + 460,
+                        CompletionItem {
+                            label: snp_prefix.clone(),
+                            detail: format!("snippet • {snp_label}"),
+                            kind: CompletionKind::Snippet,
+                        },
+                    ));
+                }
+            }
             for table in &self.table_names {
                 if let Some(s) = fuzzy_score(&prefix, table) {
                     scored.push((
@@ -423,10 +969,15 @@ impl SqlEditorView {
             }
             for &kw in SQL_KEYWORDS {
                 if let Some(s) = fuzzy_score(&prefix, kw) {
+                    let display = if self.uppercase_keywords {
+                        kw.to_string()
+                    } else {
+                        kw.to_ascii_lowercase()
+                    };
                     scored.push((
                         s + 100,
                         CompletionItem {
-                            label: kw.to_string(),
+                            label: display,
                             detail: "keyword".to_string(),
                             kind: CompletionKind::Keyword,
                         },
@@ -452,7 +1003,7 @@ impl SqlEditorView {
         self.completions = scored
             .into_iter()
             .filter(|(_, item)| seen.insert(item.label.clone()))
-            .take(8)
+            .take(10)
             .map(|(_, item)| item)
             .collect();
         self.completion_index = 0;
@@ -465,19 +1016,28 @@ impl SqlEditorView {
         };
         self.push_undo();
         let (start, _qualifier, _prefix) = self.current_completion_context();
-        self.text.replace_range(start..self.cursor, &item.label);
-        self.cursor = start + item.label.len();
-        if item.kind == CompletionKind::Function && item.label.ends_with("()") {
+        let insert_text = if item.kind == CompletionKind::Snippet {
+            self.snippets
+                .iter()
+                .find(|(p, _, _)| p == &item.label)
+                .map(|(_, _, body)| body.clone())
+                .unwrap_or_else(|| item.label.clone())
+        } else {
+            item.label.clone()
+        };
+        self.text.replace_range(start..self.cursor, &insert_text);
+        self.cursor = start + insert_text.len();
+        if item.kind == CompletionKind::Function && insert_text.ends_with("()") {
             self.cursor = self.cursor.saturating_sub(1);
         }
+        self.anchor = self.cursor;
         self.completion_open = false;
         self.completions.clear();
         cx.emit(SqlEditorEvent::Changed);
         cx.notify();
     }
 
-    fn move_vertical(&mut self, delta: isize) {
-        self.select_all = false;
+    fn move_vertical(&mut self, delta: isize, keep_anchor: bool) {
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(self.text.match_indices('\n').map(|(idx, _)| idx + 1))
             .collect();
@@ -509,45 +1069,188 @@ impl SqlEditorView {
             }
             offset += ch.len_utf8();
         }
-        self.cursor = target_start + offset;
+        self.move_cursor(target_start + offset, keep_anchor);
+    }
+
+    fn statement_start_lines(&self) -> HashMap<usize, String> {
+        let mut map = HashMap::new();
+        let mut stmt_start_line: Option<usize> = None;
+        let mut buf = String::new();
+        for (idx, line) in self.text.split('\n').enumerate() {
+            let trimmed = line.trim();
+            if stmt_start_line.is_none() && !trimmed.is_empty() && !trimmed.starts_with("--") {
+                stmt_start_line = Some(idx);
+            }
+            if stmt_start_line.is_some() {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+                if trimmed.ends_with(';') {
+                    if let Some(sl) = stmt_start_line.take() {
+                        map.insert(sl, buf.trim().to_string());
+                    }
+                    buf.clear();
+                }
+            }
+        }
+        if let Some(sl) = stmt_start_line {
+            let trimmed = buf.trim().to_string();
+            if !trimmed.is_empty() {
+                map.insert(sl, trimmed);
+            }
+        }
+        map
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let cmd = ks.modifiers.platform;
         let ctrl = ks.modifiers.control;
+        let alt = ks.modifiers.alt;
+        let shift = ks.modifiers.shift;
 
-        // Ctrl+Space -> Explicitly open schema autocomplete
-        if ctrl && ks.key == "space" {
+        // Autocomplete trigger: Alt+/ (v1) or Ctrl+Space
+        if (ctrl && ks.key == "space") || (alt && !cmd && ks.key == "/") {
             self.refresh_completions(true);
             cx.notify();
             return;
         }
 
-        // Cmd+Enter / Shift+Cmd+Enter -> Run SQL
+        // Alt+X -> Run All (`v1` §15.1)
+        if alt && !cmd && !ctrl && ks.key.eq_ignore_ascii_case("x") {
+            self.completion_open = false;
+            cx.emit(SqlEditorEvent::RunAll);
+            return;
+        }
+
+        // Shift+Alt+A -> Toggle Block Comment (`v1` §15.1)
+        if alt && shift && !cmd && ks.key.eq_ignore_ascii_case("a") {
+            self.toggle_block_comment_action(cx);
+            return;
+        }
+
+        // Shift+Alt+U / Shift+Alt+L -> Uppercase / Lowercase selection (`v1` §15.1)
+        if alt && shift && !cmd && ks.key.eq_ignore_ascii_case("u") {
+            self.transform_selection_case(true, cx);
+            return;
+        }
+        if alt && shift && !cmd && ks.key.eq_ignore_ascii_case("l") {
+            self.transform_selection_case(false, cx);
+            return;
+        }
+
+        // Alt+Up / Alt+Down -> Move line up / down (`v1` §15.1)
+        if alt && !cmd && !shift && ks.key == "up" {
+            self.move_current_line(true, cx);
+            return;
+        }
+        if alt && !cmd && !shift && ks.key == "down" {
+            self.move_current_line(false, cx);
+            return;
+        }
+
+        // Bookmarks: Mod+F2 toggle, F2 next, Shift+F2 previous
+        if cmd && ks.key == "f2" {
+            let line = self.current_line_number();
+            self.toggle_bookmark_on_line(line, cx);
+            return;
+        }
+        if !cmd && !ctrl && !alt && ks.key == "f2" {
+            let cur = self.current_line_number();
+            let target = if shift {
+                self.bookmarks
+                    .range(..cur)
+                    .next_back()
+                    .or_else(|| self.bookmarks.iter().next_back())
+                    .copied()
+            } else {
+                self.bookmarks
+                    .range((cur + 1)..)
+                    .next()
+                    .or_else(|| self.bookmarks.iter().next())
+                    .copied()
+            };
+            if let Some(line) = target {
+                self.jump_to_line(line, cx);
+            }
+            return;
+        }
+
+        // Mod+Enter -> Run selection/at cursor | Shift+Mod+Enter -> Intentions (`Expand *`) or RunAll fallback
         if (cmd || ctrl) && ks.key == "enter" {
             self.completion_open = false;
-            if ks.modifiers.shift {
-                cx.emit(SqlEditorEvent::RunAll);
+            if shift {
+                if !self.expand_select_star(cx) {
+                    cx.emit(SqlEditorEvent::RunAll);
+                }
             } else {
                 cx.emit(SqlEditorEvent::RunAtCursor);
             }
             return;
         }
 
-        // Cmd+F -> Open Find bar | Shift+Cmd+F -> Format SQL
+        // Mod+\ -> Run in New Result Tab (`v1` §15.1)
+        if cmd && ks.key == "\\" {
+            self.completion_open = false;
+            cx.emit(SqlEditorEvent::RunInNewResultTab);
+            return;
+        }
+
+        // Mod+E -> Explain Plan (`v1` §15.1)
+        if cmd && !shift && ks.key.eq_ignore_ascii_case("e") {
+            self.completion_open = false;
+            cx.emit(SqlEditorEvent::Explain);
+            return;
+        }
+
+        // Mod+/ -> Toggle Line Comment (`v1` §15.1)
+        if cmd && ks.key == "/" {
+            self.toggle_line_comment(cx);
+            return;
+        }
+
+        // Mod+Shift+X -> Expand SELECT * (`v1` §15.1)
+        if cmd && shift && ks.key.eq_ignore_ascii_case("x") {
+            self.expand_select_star(cx);
+            return;
+        }
+
+        // Mod+D -> Duplicate line | Shift+Mod+K -> Delete line | Mod+J -> Join lines
+        if cmd && !shift && ks.key.eq_ignore_ascii_case("d") {
+            self.duplicate_current_line(cx);
+            return;
+        }
+        if cmd && shift && ks.key.eq_ignore_ascii_case("k") {
+            self.delete_current_line(cx);
+            return;
+        }
+        if cmd && !shift && ks.key.eq_ignore_ascii_case("j") {
+            self.join_with_next_line(cx);
+            return;
+        }
+
+        // Mod+F -> Find | Shift+Mod+F -> Format SQL | Mod+R -> Replace | Mod+Alt+G -> Go to line
         if cmd && ks.key.eq_ignore_ascii_case("f") {
-            if ks.modifiers.shift {
+            if shift {
                 self.format_current_sql(cx);
             } else {
                 self.open_find(window, cx);
             }
             return;
         }
+        if cmd && !shift && !alt && ks.key.eq_ignore_ascii_case("r") {
+            self.open_replace(window, cx);
+            return;
+        }
+        if cmd && alt && ks.key.eq_ignore_ascii_case("g") {
+            self.open_goto_line(window, cx);
+            return;
+        }
 
         // Cmd+Z / Shift+Cmd+Z -> Undo / Redo
         if cmd && ks.key.eq_ignore_ascii_case("z") {
-            if ks.modifiers.shift {
+            if shift {
                 self.redo(cx);
             } else {
                 self.undo(cx);
@@ -563,13 +1266,19 @@ impl SqlEditorView {
 
         // Cmd+A / C / V / X
         if cmd && ks.key.eq_ignore_ascii_case("a") {
-            self.select_all = !self.text.is_empty();
+            self.anchor = 0;
             self.cursor = self.text.len();
             cx.notify();
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("c") {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
+            let copied = if let Some(sel) = self.selected_text() {
+                sel.to_string()
+            } else {
+                let (s, e) = self.current_line_bounds();
+                self.text[s..e].to_string()
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(copied));
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("v") {
@@ -584,15 +1293,41 @@ impl SqlEditorView {
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("x") {
-            if self.select_all {
+            if let Some(sel) = self.selected_text().map(str::to_string) {
+                cx.write_to_clipboard(ClipboardItem::new_string(sel));
                 self.push_undo();
-                cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
-                self.text.clear();
-                self.cursor = 0;
-                self.select_all = false;
+                self.delete_selection();
                 cx.emit(SqlEditorEvent::Changed);
                 cx.notify();
+            } else {
+                let (s, e) = self.current_line_bounds();
+                cx.write_to_clipboard(ClipboardItem::new_string(self.text[s..e].to_string()));
+                self.delete_current_line(cx);
             }
+            return;
+        }
+
+        // Cmd+Left/Right/Up/Down -> line/doc boundaries
+        if cmd && ks.key == "left" {
+            let (s, _) = self.current_line_bounds();
+            self.move_cursor(s, shift);
+            cx.notify();
+            return;
+        }
+        if cmd && ks.key == "right" {
+            let (_, e) = self.current_line_bounds();
+            self.move_cursor(e, shift);
+            cx.notify();
+            return;
+        }
+        if cmd && ks.key == "up" {
+            self.move_cursor(0, shift);
+            cx.notify();
+            return;
+        }
+        if cmd && ks.key == "down" {
+            self.move_cursor(self.text.len(), shift);
+            cx.notify();
             return;
         }
 
@@ -630,37 +1365,40 @@ impl SqlEditorView {
         }
 
         match ks.key.as_str() {
-            "escape" if self.find_open => {
+            "escape" if self.find_open || self.goto_open => {
                 self.find_open = false;
+                self.replace_open = false;
+                self.goto_open = false;
                 cx.notify();
             }
             "backspace" => {
-                if self.select_all || self.cursor > 0 {
+                if self.has_selection() || self.cursor > 0 {
                     self.push_undo();
                 }
-                if self.select_all {
-                    self.text.clear();
-                    self.cursor = 0;
-                    self.select_all = false;
-                } else if self.cursor > 0 {
-                    let prev = self.prev_char_boundary(self.cursor);
+                if !self.delete_selection() && self.cursor > 0 {
+                    let prev = if alt {
+                        self.prev_word_boundary(self.cursor)
+                    } else {
+                        self.prev_char_boundary(self.cursor)
+                    };
                     self.text.drain(prev..self.cursor);
                     self.cursor = prev;
+                    self.anchor = prev;
                 }
                 self.refresh_completions(false);
                 cx.emit(SqlEditorEvent::Changed);
                 cx.notify();
             }
             "delete" => {
-                if self.select_all || self.cursor < self.text.len() {
+                if self.has_selection() || self.cursor < self.text.len() {
                     self.push_undo();
                 }
-                if self.select_all {
-                    self.text.clear();
-                    self.cursor = 0;
-                    self.select_all = false;
-                } else if self.cursor < self.text.len() {
-                    let next = self.next_char_boundary(self.cursor);
+                if !self.delete_selection() && self.cursor < self.text.len() {
+                    let next = if alt {
+                        self.next_word_boundary(self.cursor)
+                    } else {
+                        self.next_char_boundary(self.cursor)
+                    };
                     self.text.drain(self.cursor..next);
                 }
                 self.refresh_completions(false);
@@ -668,54 +1406,75 @@ impl SqlEditorView {
                 cx.notify();
             }
             "enter" => {
+                if shift {
+                    let (_, end) = self.current_line_bounds();
+                    self.move_cursor(end, false);
+                }
                 self.insert_str("\n");
                 self.completion_open = false;
                 cx.emit(SqlEditorEvent::Changed);
                 cx.notify();
             }
             "tab" => {
-                self.insert_str("  ");
+                let indent = " ".repeat((self.indent_spaces as usize).clamp(1, 8));
+                if shift {
+                    let (start, _) = self.current_line_bounds();
+                    if self.text[start..].starts_with(&indent) {
+                        self.push_undo();
+                        self.text.drain(start..start + indent.len());
+                        self.cursor = self.cursor.saturating_sub(indent.len());
+                        self.anchor = self.cursor;
+                    }
+                } else {
+                    self.insert_str(&indent);
+                }
                 self.completion_open = false;
                 cx.emit(SqlEditorEvent::Changed);
                 cx.notify();
             }
             "left" => {
-                self.select_all = false;
-                self.cursor = self.prev_char_boundary(self.cursor);
+                let target = if !shift && self.has_selection() {
+                    self.selected_range().start
+                } else if alt {
+                    self.prev_word_boundary(self.cursor)
+                } else {
+                    self.prev_char_boundary(self.cursor)
+                };
+                self.move_cursor(target, shift);
                 self.completion_open = false;
                 cx.notify();
             }
             "right" => {
-                self.select_all = false;
-                self.cursor = self.next_char_boundary(self.cursor);
+                let target = if !shift && self.has_selection() {
+                    self.selected_range().end
+                } else if alt {
+                    self.next_word_boundary(self.cursor)
+                } else {
+                    self.next_char_boundary(self.cursor)
+                };
+                self.move_cursor(target, shift);
                 self.completion_open = false;
                 cx.notify();
             }
             "up" => {
-                self.move_vertical(-1);
+                self.move_vertical(-1, shift);
                 self.completion_open = false;
                 cx.notify();
             }
             "down" => {
-                self.move_vertical(1);
+                self.move_vertical(1, shift);
                 self.completion_open = false;
                 cx.notify();
             }
             "home" => {
-                self.select_all = false;
-                self.cursor = self.text[..self.cursor]
-                    .rfind('\n')
-                    .map(|idx| idx + 1)
-                    .unwrap_or(0);
+                let (s, _) = self.current_line_bounds();
+                self.move_cursor(s, shift);
                 self.completion_open = false;
                 cx.notify();
             }
             "end" => {
-                self.select_all = false;
-                self.cursor = self.text[self.cursor..]
-                    .find('\n')
-                    .map(|rel| self.cursor + rel)
-                    .unwrap_or(self.text.len());
+                let (_, e) = self.current_line_bounds();
+                self.move_cursor(e, shift);
                 self.completion_open = false;
                 cx.notify();
             }
@@ -735,28 +1494,26 @@ impl SqlEditorView {
             }
         }
     }
-
-    fn render_highlighted_slice(segment: &str, theme: &DbxTheme) -> impl IntoElement {
-        if segment.is_empty() {
-            return div().child(SharedString::from("")).into_any_element();
-        }
-        let spans = highlight_sql_line(segment, theme);
-        StyledText::new(SharedString::from(segment.to_string()))
-            .with_highlights(spans)
-            .into_any_element()
-    }
 }
 
 impl Render for SqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let is_focused = self.focus_handle.is_focused(window);
-        let select_all = self.select_all;
+        let sel = self.selected_range();
 
-        let mut lines: Vec<(usize, &str, usize)> = Vec::new();
-        let mut start = 0;
-        for (line_idx, segment) in self.text.split('\n').enumerate() {
-            lines.push((line_idx, segment, start));
+        let raw_lines: Vec<&str> = self.text.split('\n').collect();
+        let line_highlights = highlight_sql_lines(&raw_lines, self.dialect, &theme);
+        let stmt_starts = if self.show_run_gutter {
+            self.statement_start_lines()
+        } else {
+            HashMap::new()
+        };
+
+        let mut lines: Vec<(usize, &str, usize)> = Vec::with_capacity(raw_lines.len().max(1));
+        let mut start = 0usize;
+        for (line_idx, segment) in raw_lines.iter().enumerate() {
+            lines.push((line_idx, *segment, start));
             start += segment.len() + 1;
         }
         if lines.is_empty() {
@@ -765,7 +1522,9 @@ impl Render for SqlEditorView {
 
         let cursor = self.cursor;
         let mut active_line_idx = 0usize;
-        let mut lines_container = v_flex().flex_1().py(px(8.0)).gap(px(2.0));
+        let font_px = self.font_size_px;
+        let line_h = (font_px * 1.48).max(19.0);
+        let mut lines_container = v_flex().flex_1().py(px(6.0)).gap(px(1.0));
 
         for (line_idx, segment, line_start) in lines {
             let line_end = line_start + segment.len();
@@ -773,132 +1532,337 @@ impl Render for SqlEditorView {
             if has_cursor {
                 active_line_idx = line_idx;
             }
+            let line_no = line_idx + 1;
+            let is_bookmarked = self.bookmarks.contains(&line_no);
+            let stmt_to_run = stmt_starts.get(&line_idx).cloned();
 
-            let line_content = if has_cursor {
-                let rel = cursor - line_start;
+            let mut spans = line_highlights
+                .get(line_idx)
+                .cloned()
+                .unwrap_or_default();
+
+            // Apply selection background highlight on intersecting span
+            if sel.start < sel.end && sel.end > line_start && sel.start < line_end {
+                let s0 = sel.start.saturating_sub(line_start).min(segment.len());
+                let s1 = sel.end.saturating_sub(line_start).min(segment.len());
+                if s0 < s1 {
+                    spans.push((
+                        s0..s1,
+                        gpui::HighlightStyle {
+                            background_color: Some(theme.bg_selected.into()),
+                            ..Default::default()
+                        },
+                    ));
+                    spans.sort_by_key(|(r, _)| r.start);
+                }
+            }
+
+            let line_content = if has_cursor && sel.start == sel.end {
+                let rel = (cursor - line_start).min(segment.len());
                 let before = &segment[..rel];
                 let after = &segment[rel..];
+                let before_spans: Vec<_> = spans
+                    .iter()
+                    .filter(|(r, _)| r.start < rel)
+                    .map(|(r, s)| (r.start..r.end.min(rel), *s))
+                    .collect();
+                let after_spans: Vec<_> = spans
+                    .iter()
+                    .filter(|(r, _)| r.end > rel)
+                    .map(|(r, s)| (r.start.saturating_sub(rel)..(r.end - rel), *s))
+                    .collect();
                 h_flex()
                     .flex_1()
-                    .min_h(px(19.0))
-                    .when(select_all, |el| el.bg(theme.bg_selected))
-                    .child(Self::render_highlighted_slice(before, &theme))
-                    .child(div().w(px(2.0)).h(px(16.0)).bg(theme.border_focus))
-                    .child(Self::render_highlighted_slice(after, &theme))
+                    .min_h(px(line_h))
+                    .when(!self.word_wrap, |el| el.whitespace_nowrap())
+                    .child(if before.is_empty() {
+                        div().into_any_element()
+                    } else {
+                        StyledText::new(SharedString::from(before.to_string()))
+                            .with_highlights(before_spans)
+                            .into_any_element()
+                    })
+                    .child(div().w(px(2.0)).h(px(font_px + 3.0)).bg(theme.border_focus))
+                    .child(if after.is_empty() {
+                        div().into_any_element()
+                    } else {
+                        StyledText::new(SharedString::from(after.to_string()))
+                            .with_highlights(after_spans)
+                            .into_any_element()
+                    })
             } else {
                 h_flex()
                     .flex_1()
-                    .min_h(px(19.0))
-                    .when(select_all && !segment.is_empty(), |el| {
-                        el.bg(theme.bg_selected)
-                    })
+                    .min_h(px(line_h))
+                    .when(!self.word_wrap, |el| el.whitespace_nowrap())
                     .child(if segment.is_empty() {
                         div().child(SharedString::from(" ")).into_any_element()
                     } else {
-                        Self::render_highlighted_slice(segment, &theme)
+                        StyledText::new(SharedString::from(segment.to_string()))
+                            .with_highlights(spans)
                             .into_any_element()
                     })
             };
 
+            let seg_len = segment.len();
             lines_container = lines_container.child(
                 h_flex()
                     .id(("sql-line", line_idx))
                     .w_full()
-                    .px(px(8.0))
-                    .gap(px(12.0))
+                    .px(px(6.0))
+                    .gap(px(6.0))
                     .when(has_cursor, |el| el.bg(theme.bg_hover))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             window.focus(&this.focus_handle, cx);
-                            this.cursor = line_end.min(this.text.len());
-                            this.select_all = false;
+                            if ev.click_count >= 3 {
+                                this.anchor = line_start;
+                                this.cursor = line_end.min(this.text.len());
+                            } else if ev.click_count == 2 {
+                                let approx = line_start + (seg_len / 2);
+                                let pos = approx.min(this.text.len());
+                                let w_start = this.prev_word_boundary(pos);
+                                let w_end = this.next_word_boundary(pos);
+                                this.anchor = w_start;
+                                this.cursor = w_end;
+                            } else {
+                                this.cursor = line_end.min(this.text.len());
+                                if !ev.modifiers.shift {
+                                    this.anchor = this.cursor;
+                                }
+                            }
                             this.completion_open = false;
                             cx.notify();
                         }),
                     )
+                    // 1. Run Statement Gutter
+                    .when(self.show_run_gutter, |row| {
+                        row.child(if let Some(stmt_sql) = stmt_to_run {
+                            div()
+                                .id(("sql-run-gutter", line_idx))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .hover({
+                                    let bg = theme.success_bg;
+                                    move |s| s.bg(bg)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(SqlEditorEvent::RunStatement(stmt_sql.clone()));
+                                    }),
+                                )
+                                .child(icon(DbxIcon::Play, 9.0, theme.success))
+                                .into_any_element()
+                        } else {
+                            div().w(px(14.0)).into_any_element()
+                        })
+                    })
+                    // 2. Bookmark Gutter
                     .child(
                         div()
-                            .w(px(30.0))
+                            .id(("sql-bm-gutter", line_idx))
+                            .w(px(10.0))
+                            .h(px(14.0))
                             .flex()
-                            .justify_end()
-                            .text_xs()
-                            .text_color(if has_cursor {
-                                theme.text_primary
-                            } else {
-                                theme.text_muted
-                            })
-                            .child(format!("{}", line_idx + 1)),
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_bookmark_on_line(line_no, cx);
+                                }),
+                            )
+                            .when(is_bookmarked, |el| {
+                                el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(theme.accent))
+                            }),
                     )
+                    // 3. Line Number Gutter
+                    .when(self.show_line_numbers, |row| {
+                        row.child(
+                            div()
+                                .id(("sql-ln-gutter", line_idx))
+                                .w(px(28.0))
+                                .flex()
+                                .justify_end()
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(if has_cursor {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus_handle, cx);
+                                        this.anchor = line_start;
+                                        this.cursor = line_end.min(this.text.len());
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("{line_no}")),
+                        )
+                    })
                     .child(line_content),
             );
         }
 
-        // Inline Find bar (`Cmd+F`)
+        // Inline Find & Replace bar (`Mod+F` / `Mod+R`)
         let find_bar = if self.find_open {
             let match_label = if self.find_matches.is_empty() {
-                "0 matches".to_string()
+                "0/0".to_string()
             } else {
                 format!("{}/{}", self.find_index + 1, self.find_matches.len())
             };
             Some(
-                h_flex()
+                v_flex()
                     .absolute()
                     .top(px(6.0))
                     .right(px(10.0))
-                    .w(px(340.0))
+                    .w(px(420.0))
                     .p(px(6.0))
-                    .gap(px(6.0))
-                    .rounded(px(6.0))
+                    .gap(px(5.0))
+                    .rounded(theme.r_md())
                     .bg(theme.bg_popover)
                     .border_1()
                     .border_color(theme.border_focus)
-                    .child(icon(DbxIcon::Search, 13.0, theme.text_muted))
-                    .child(div().flex_1().child(self.find_input.clone()))
-                    .child(badge(match_label, &theme))
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        toolbar_button("sql-find-prev", "↑", &theme).on_click(cx.listener(
-                            |this, _ev, _window, cx| {
-                                this.find_prev(cx);
-                            },
-                        )),
+                        h_flex()
+                            .gap(px(4.0))
+                            .child(icon(DbxIcon::Search, 13.0, theme.text_muted))
+                            .child(div().flex_1().child(self.find_input.clone()))
+                            .child(
+                                toolbar_button("sql-find-case", "Aa", &theme)
+                                    .when(self.find_case_sensitive, |el| el.bg(theme.bg_selected))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.find_case_sensitive = !this.find_case_sensitive;
+                                        let q = this.find_input.read(cx).value().to_string();
+                                        this.recompute_find_matches(&q);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("sql-find-word", "W", &theme)
+                                    .when(self.find_whole_word, |el| el.bg(theme.bg_selected))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.find_whole_word = !this.find_whole_word;
+                                        let q = this.find_input.read(cx).value().to_string();
+                                        this.recompute_find_matches(&q);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("sql-find-regex", ".*", &theme)
+                                    .when(self.find_regex, |el| el.bg(theme.bg_selected))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.find_regex = !this.find_regex;
+                                        let q = this.find_input.read(cx).value().to_string();
+                                        this.recompute_find_matches(&q);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(badge(match_label, &theme))
+                            .child(toolbar_button("sql-find-prev", "↑", &theme).on_click(
+                                cx.listener(|this, _ev, _w, cx| this.find_prev(cx)),
+                            ))
+                            .child(toolbar_button("sql-find-next", "↓", &theme).on_click(
+                                cx.listener(|this, _ev, _w, cx| this.find_next(cx)),
+                            ))
+                            .child(
+                                toolbar_button("sql-toggle-replace", "⇄", &theme)
+                                    .when(self.replace_open, |el| el.bg(theme.bg_selected))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.replace_open = !this.replace_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(toolbar_button("sql-find-close", "×", &theme).on_click(
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.find_open = false;
+                                    this.replace_open = false;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )),
                     )
-                    .child(
-                        toolbar_button("sql-find-next", "↓", &theme).on_click(cx.listener(
-                            |this, _ev, _window, cx| {
-                                this.find_next(cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        toolbar_button("sql-find-close", "×", &theme).on_click(cx.listener(
-                            |this, _ev, window, cx| {
-                                this.find_open = false;
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .when(self.replace_open, |bar| {
+                        bar.child(
+                            h_flex()
+                                .gap(px(4.0))
+                                .child(div().w(px(13.0)))
+                                .child(div().flex_1().child(self.replace_input.clone()))
+                                .child(toolbar_button("sql-replace-one", "Replace", &theme).on_click(
+                                    cx.listener(|this, _ev, _w, cx| this.replace_current_match(cx)),
+                                ))
+                                .child(toolbar_button("sql-replace-all", "All", &theme).on_click(
+                                    cx.listener(|this, _ev, _w, cx| this.replace_all_matches(cx)),
+                                )),
+                        )
+                    }),
             )
         } else {
             None
         };
 
-        // Schema-aware autocomplete popup anchored near active line
+        // Go-to-Line bar (`Mod+Alt+G`)
+        let goto_bar = if self.goto_open {
+            Some(
+                h_flex()
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(10.0))
+                    .w(px(230.0))
+                    .p(px(6.0))
+                    .gap(px(6.0))
+                    .rounded(theme.r_md())
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border_focus)
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().text_xs().text_color(theme.text_muted).child("Line:"))
+                    .child(div().flex_1().child(self.goto_input.clone()))
+                    .child(toolbar_button("sql-goto-close", "×", &theme).on_click(cx.listener(
+                        |this, _ev, window, cx| {
+                            this.goto_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        },
+                    ))),
+            )
+        } else {
+            None
+        };
+
+        // Autocomplete popup
         let completion_popup = if self.completion_open && !self.completions.is_empty() && is_focused
         {
-            let top_px = ((active_line_idx + 1) as f32 * 21.0 + 10.0).min(165.0);
+            let top_px = ((active_line_idx + 1) as f32 * (line_h + 1.0) + 10.0).min(175.0);
             let mut list = v_flex()
                 .absolute()
                 .top(px(top_px))
-                .left(px(54.0))
-                .w(px(320.0))
+                .left(px(64.0))
+                .w(px(340.0))
                 .p(px(4.0))
-                .rounded(px(6.0))
+                .rounded(theme.r_md())
                 .bg(theme.bg_popover)
                 .border_1()
                 .border_color(theme.border_focus)
+                .shadow_md()
                 .gap(px(2.0));
 
             for (idx, item) in self.completions.iter().enumerate() {
@@ -908,13 +1872,14 @@ impl Render for SqlEditorView {
                     CompletionKind::Column => theme.success,
                     CompletionKind::Keyword => theme.sql_keyword,
                     CompletionKind::Function => theme.sql_function,
+                    CompletionKind::Snippet => theme.warning,
                 };
                 list = list.child(
                     h_flex()
                         .id(("sql-comp", idx))
                         .px(px(8.0))
                         .py(px(4.0))
-                        .rounded(px(4.0))
+                        .rounded(theme.r_sm())
                         .gap(px(8.0))
                         .cursor_pointer()
                         .bg(if selected {
@@ -927,7 +1892,7 @@ impl Render for SqlEditorView {
                         }))
                         .child(
                             div()
-                                .w(px(28.0))
+                                .w(px(30.0))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(badge_color)
@@ -962,8 +1927,16 @@ impl Render for SqlEditorView {
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.select_all = false;
+                    this.anchor = this.cursor;
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle, cx);
+                    cx.emit(SqlEditorEvent::ContextMenu(ev.position));
                 }),
             )
             .size_full()
@@ -974,13 +1947,14 @@ impl Render for SqlEditorView {
             } else {
                 theme.border_subtle
             })
-            .font_family("Menlo")
-            .text_sm()
+            .font_family(self.font_family.clone())
+            .text_size(px(font_px))
             .text_color(theme.text_primary)
             .overflow_y_scroll()
             .cursor_text()
             .child(lines_container)
             .children(find_bar)
+            .children(goto_bar)
             .children(completion_popup)
     }
 }

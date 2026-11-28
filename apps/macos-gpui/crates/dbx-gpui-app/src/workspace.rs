@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use dbx_core::models::connection::{ConnectionConfig, DatabaseType};
 use dbx_gpui_grid::{DataGridEvent, DataGridView, EditableTableContext};
 use dbx_gpui_ui::{
-    AccentPalette, DbxIcon, DbxTheme, SqlEditorEvent, SqlEditorView, TextFieldEvent, TextFieldView,
-    ThemeMode, danger_button, db_logo, h_flex, icon, toolbar_button, v_flex,
+    AccentPalette, ContextMenuItem, ContextMenuState, CornerStyle, DbxIcon, DbxTheme,
+    EditorThemeId, LayoutMode, SqlEditorEvent, SqlEditorView, TextFieldEvent, TextFieldView,
+    ThemeMode, UiPalette, badge, danger_button, db_logo, h_flex, icon, primary_button, prod_badge,
+    readonly_badge, render_context_menu, toolbar_button, v_flex,
 };
 use dbx_types::types::{ColumnInfo, DatabaseInfo, TableInfo};
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, SharedString, Subscription, Task, Window, WindowControlArea, div, prelude::*, px,
-    rgb,
+    Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Task, Window, WindowControlArea, div,
+    prelude::*, px, rgb,
 };
 use gpui_tokio::Tokio;
 use tokio_util::sync::CancellationToken;
@@ -19,21 +22,30 @@ use crate::admin_view::{AdminHubView, AdminSubTab, AdminViewEvent};
 use crate::chart_view::QueryChartView;
 use crate::connection_modal::{ConnectionModalEvent, ConnectionModalView};
 use crate::core_bridge::{
-    ConnectionGroup, DbxCoreGlobal, GpuiWorkspacePrefs, connect_and_load_schema,
-    db_logo_key_for_config, delete_connection_config, delete_saved_sql_snippet,
-    ensure_demo_sqlite_connection, execute_dml_statements, execute_explain_sql, execute_sql,
-    extract_statement_at_cursor, load_connection_groups, load_database_tables, load_gpui_prefs,
+    ConnectionGroup, DbxCoreGlobal, GpuiWorkspacePrefs, SchemaObjectsSnapshot, assess_sql_risk,
+    begin_manual_transaction, build_table_select_sql, clear_query_history,
+    commit_manual_transaction, connect_and_load_schema, db_logo_key_for_config,
+    delete_connection_config, delete_saved_sql_snippet, dialect_key_for_db_type,
+    disconnect_connection, duplicate_connection_config, ensure_demo_sqlite_connection,
+    execute_dml_statements, execute_explain_sql_with_analyze, execute_in_manual_transaction,
+    execute_sql, extract_sql_parameters, extract_statement_at_cursor, is_mq_rabbitmq_config,
+    load_connection_groups, load_database_tables, load_exact_row_count, load_gpui_prefs,
     load_recent_history, load_saved_connections, load_saved_sql_files, load_settings_bundle,
     load_table_columns, load_table_structure, load_tables_for_schema, record_query_history,
-    save_connection_groups, save_sql_snippet,
+    rollback_manual_transaction, save_connection_groups, save_gpui_prefs, save_sql_snippet,
+    sql_dialect_for_config, substitute_sql_parameters, unlock_connection_writes,
+    v1_engine_for_config,
 };
 use crate::diagram_view::ErDiagramView;
 use crate::diff_view::{DiffCompareView, DiffMode, DiffViewEvent};
+use crate::elasticsearch_view::ElasticsearchBrowserView;
 use crate::explain_view::{ExplainPlanView, ExplainViewEvent};
 use crate::mongo_view::MongoBrowserView;
+use crate::mq_view::MqConsoleView;
+use crate::object_browser::{ObjectBrowserEvent, ObjectBrowserView};
 use crate::quick_open::{QuickOpenAction, QuickOpenEntry, QuickOpenEvent, QuickOpenView};
 use crate::redis_view::RedisBrowserView;
-use crate::right_dock::{RightDockEvent, RightDockTab, RightDockView};
+use crate::right_dock::{BookmarkItem, RightDockEvent, RightDockTab, RightDockView};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::structure_view::{StructureViewEvent, TableStructureView};
 use crate::transfer_view::{DataTransferView, TransferSubTab};
@@ -60,8 +72,37 @@ enum TableTabMode {
     Chart,
 }
 
+#[derive(Clone, Debug)]
+enum ContextMenuTarget {
+    Tab(usize),
+    Connection(String),
+    Table(String),
+    Editor,
+}
+
+#[derive(Clone, Debug)]
+enum PendingSafetyAction {
+    RunSql { sql: String, new_result_tab: bool },
+    CommitDml(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+struct SafetyConfirmModal {
+    title: SharedString,
+    message: SharedString,
+    sql_preview: SharedString,
+    is_readonly_unlock: bool,
+    connection_id: String,
+    action: PendingSafetyAction,
+}
+
+struct ParamPromptModal {
+    raw_sql: String,
+    new_result_tab: bool,
+    fields: Vec<(String, Entity<TextFieldView>)>,
+}
+
 enum TabContent {
-    /// Dedicated Full-Height Table Data Tab matching DBX main (breadcrumb bar + full-height DataGrid, zero SQL editor clutter).
     TableData {
         connection_id: String,
         connection_name: String,
@@ -74,7 +115,6 @@ enum TabContent {
         grid: Entity<DataGridView>,
         _grid_sub: Subscription,
     },
-    /// Full SQL Query Tab (Editor + draggable splitter + DataGrid / Charts / Structure / Explain).
     Sql {
         source_table: Option<String>,
         editor: Entity<SqlEditorView>,
@@ -87,6 +127,16 @@ enum TabContent {
     },
     Mongo {
         view: Entity<MongoBrowserView>,
+    },
+    Elasticsearch {
+        view: Entity<ElasticsearchBrowserView>,
+    },
+    Mq {
+        view: Entity<MqConsoleView>,
+    },
+    ObjectBrowser {
+        view: Entity<ObjectBrowserView>,
+        _sub: Subscription,
     },
     Transfer {
         view: Entity<DataTransferView>,
@@ -111,6 +161,8 @@ enum TabContent {
 struct WorkspaceTab {
     id: usize,
     title: SharedString,
+    pinned: bool,
+    dirty: bool,
     content: TabContent,
 }
 
@@ -121,6 +173,9 @@ impl WorkspaceTab {
             TabContent::Sql { .. } => (DbxIcon::Code, false),
             TabContent::Redis { .. } => (DbxIcon::Key, false),
             TabContent::Mongo { .. } => (DbxIcon::Braces, true),
+            TabContent::Elasticsearch { .. } => (DbxIcon::Search, false),
+            TabContent::Mq { .. } => (DbxIcon::Layers, false),
+            TabContent::ObjectBrowser { .. } => (DbxIcon::Database, true),
             TabContent::Transfer { .. } => (DbxIcon::ArrowLeftRight, false),
             TabContent::Diff { .. } => (DbxIcon::GitCompare, false),
             TabContent::Diagram { .. } => (DbxIcon::Network, false),
@@ -134,7 +189,7 @@ impl WorkspaceTab {
     }
 }
 
-/// Native macOS Rust + GPUI DBX Desktop Workspace calibrated 1:1 against DBX main (`apps/desktop/src/`).
+/// Native macOS Rust + GPUI DBX Desktop Workspace matching v1 local-only specification.
 pub struct DbxWorkspace {
     theme_mode: ThemeMode,
     accent: AccentPalette,
@@ -142,25 +197,31 @@ pub struct DbxWorkspace {
     prefs: GpuiWorkspacePrefs,
     focus_handle: FocusHandle,
 
-    // Toolbar dropdown & Toast state
     more_menu_open: bool,
+    zen_mode: bool,
     toast_message: Option<SharedString>,
+    context_menu: Option<(ContextMenuState, ContextMenuTarget)>,
+    safety_modal: Option<SafetyConfirmModal>,
+    param_modal: Option<ParamPromptModal>,
 
-    // Resizable panel dimensions & collapse state
+    // Manual transaction & temporary Read-Only unlock tracking
+    manual_tx_mode: bool,
+    manual_tx_session_id: Option<String>,
+    unlocked_until: HashMap<String, Instant>,
+
     sidebar_collapsed: bool,
     sidebar_width: f32,
     editor_height: f32,
     dragging: Option<DragState>,
 
-    // Connection Groups (Folders) with inline rename + Delete confirmation modal
     groups: Vec<ConnectionGroup>,
     renaming_group_id: Option<String>,
     group_rename_input: Entity<TextFieldView>,
     _group_rename_sub: Subscription,
-    delete_group_confirm: Option<(String, String, bool)>, // (group_id, group_name, also_delete_conns)
+    delete_group_confirm: Option<(String, String, bool)>,
 
-    // Unified Hierarchical Tree state (Connection → Database → Schema → Tables / Views → Columns)
     connections: Vec<ConnectionConfig>,
+    connected_ids: HashSet<String>,
     active_connection_id: Option<String>,
     expanded_connections: HashSet<String>,
     databases: Vec<DatabaseInfo>,
@@ -168,6 +229,7 @@ pub struct DbxWorkspace {
     schemas: Vec<String>,
     active_schema: Option<String>,
     tables: Vec<TableInfo>,
+    schema_objects: SchemaObjectsSnapshot,
     tables_group_expanded: bool,
     views_group_expanded: bool,
     expanded_tables: HashSet<String>,
@@ -177,11 +239,11 @@ pub struct DbxWorkspace {
     sidebar_filter: String,
     connecting: bool,
 
-    // Welcome Dashboard & Multi-mode Workspace Tabs
     welcome_view: Entity<WelcomeView>,
     _welcome_sub: Subscription,
     show_welcome: bool,
     tabs: Vec<WorkspaceTab>,
+    closed_sql_tabs: Vec<(String, String)>,
     active_tab_index: usize,
     next_tab_id: usize,
     bottom_mode: BottomPaneMode,
@@ -193,12 +255,10 @@ pub struct DbxWorkspace {
     active_query_task: Option<Task<()>>,
     active_cancel_token: Option<CancellationToken>,
 
-    // Right Dock (History & Saved SQL)
     right_dock_open: bool,
     right_dock: Entity<RightDockView>,
     _right_dock_sub: Subscription,
 
-    // Modals (Connection Editor & Quick Open Cmd+K)
     connection_modal: Option<(Entity<ConnectionModalView>, Subscription)>,
     quick_open: Option<(Entity<QuickOpenView>, Subscription)>,
 
@@ -217,15 +277,18 @@ impl DbxWorkspace {
         let prefs = load_gpui_prefs(&data_dir);
         let theme_mode = ThemeMode::Light;
         let accent = AccentPalette::from_key(&prefs.accent_palette);
-        let theme = DbxTheme::for_mode_and_accent(theme_mode, accent);
+        let theme = Self::resolve_theme_from_prefs(theme_mode, &prefs);
         let groups = load_connection_groups(&data_dir);
 
-        let history = load_recent_history(&data_dir, 50);
+        let history = load_recent_history(&data_dir, 80);
         let saved_sql = load_saved_sql_files(&data_dir);
 
         let welcome_view = cx.new(|_| WelcomeView::new(theme, Vec::new(), None, history.clone()));
         let _welcome_sub = cx.subscribe(&welcome_view, |this, _w, ev: &WelcomeEvent, cx| match ev {
             WelcomeEvent::NewConnection => this.open_connection_modal(None, cx),
+            WelcomeEvent::NewConnectionForEngine(key) => {
+                this.open_connection_modal_for_engine_key(key, cx)
+            }
             WelcomeEvent::NewQuery => {
                 let idx = this.next_tab_id;
                 this.add_sql_tab(format!("Query {idx}"), None, "SELECT 1 AS ok;", cx);
@@ -236,13 +299,22 @@ impl DbxWorkspace {
                 this.add_sql_tab(title.clone(), None, sql, cx);
             }
             WelcomeEvent::OpenQuickOpen => {
-                this.status_message = SharedString::from("Press ⌘K to open Quick Open");
-                cx.notify();
+                this.show_toast("Press ⌘P or ⌘K to open Quick Open", cx);
             }
             WelcomeEvent::OpenSettings => this.open_settings_tab(cx),
+            WelcomeEvent::OpenTransfer => this.open_transfer_tab(TransferSubTab::Export, cx),
+            WelcomeEvent::OpenSchemaDiff => this.open_diff_tab(DiffMode::SchemaDiff, cx),
+            WelcomeEvent::OpenDataCompare => this.open_diff_tab(DiffMode::DataCompare, cx),
         });
 
-        let right_dock = cx.new(|_| RightDockView::new(theme, history, saved_sql));
+        let mounted_dir = prefs.mounted_sql_dir.clone();
+        let right_dock = cx.new(|cx| {
+            let mut dock = RightDockView::new(theme, history, saved_sql, cx);
+            if mounted_dir.is_some() {
+                dock.set_mounted_sql_dir(mounted_dir, cx);
+            }
+            dock
+        });
         let _right_dock_sub =
             cx.subscribe(&right_dock, |this, _dock, ev: &RightDockEvent, cx| match ev {
                 RightDockEvent::LoadSql { title, sql } => {
@@ -256,9 +328,39 @@ impl DbxWorkspace {
                     if let Ok(updated) = delete_saved_sql_snippet(&dir, id) {
                         this.right_dock
                             .update(cx, |d, cx| d.set_saved_sql(updated, cx));
-                        this.status_message = SharedString::from("Deleted saved SQL snippet");
+                        this.sync_welcome(cx);
+                        this.show_toast("Deleted saved SQL snippet", cx);
+                    }
+                }
+                RightDockEvent::ClearHistory => {
+                    let dir = cx.global::<DbxCoreGlobal>().data_dir.clone();
+                    if clear_query_history(&dir).is_ok() {
+                        this.right_dock
+                            .update(cx, |d, cx| d.set_history(Vec::new(), cx));
+                        this.sync_welcome(cx);
+                        this.show_toast("Query history cleared", cx);
+                    }
+                }
+                RightDockEvent::RefreshHistory => {
+                    let dir = cx.global::<DbxCoreGlobal>().data_dir.clone();
+                    let latest = load_recent_history(&dir, 80);
+                    this.right_dock
+                        .update(cx, |d, cx| d.set_history(latest, cx));
+                }
+                RightDockEvent::JumpToBookmark { tab_id, line } => {
+                    if let Some(pos) = this.tabs.iter().position(|t| t.id as u64 == *tab_id) {
+                        this.active_tab_index = pos;
+                        this.show_welcome = false;
+                        if let TabContent::Sql { editor, .. } = &this.tabs[pos].content {
+                            editor.update(cx, |ed, cx| ed.jump_to_line(*line, cx));
+                        }
                         cx.notify();
                     }
+                }
+                RightDockEvent::SetMountedSqlDir(dir_opt) => {
+                    this.prefs.mounted_sql_dir = dir_opt.clone();
+                    let data_dir = cx.global::<DbxCoreGlobal>().data_dir.clone();
+                    let _ = save_gpui_prefs(&data_dir, &this.prefs);
                 }
                 RightDockEvent::Close => {
                     this.right_dock_open = false;
@@ -266,12 +368,23 @@ impl DbxWorkspace {
                 }
             });
 
-        let structure_view = cx.new(|_| TableStructureView::new(theme));
+        let structure_view = cx.new(|cx| TableStructureView::new(theme, cx));
         let _structure_sub = cx.subscribe(
             &structure_view,
             |this, _sv, ev: &StructureViewEvent, cx| match ev {
                 StructureViewEvent::OpenSqlInEditor(sql) => {
                     this.add_sql_tab("DDL", None, sql, cx);
+                }
+                StructureViewEvent::ApplyDdl(stmts) => {
+                    this.commit_grid_dml(stmts.clone(), cx);
+                }
+                StructureViewEvent::Refresh => {
+                    if let Some(tab) = this.tabs.get(this.active_tab_index) {
+                        if let TabContent::TableData { table_name, .. } = &tab.content {
+                            let tn = table_name.clone();
+                            this.open_table_structure(tn, cx);
+                        }
+                    }
                 }
                 StructureViewEvent::Close => {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab_index) {
@@ -287,9 +400,14 @@ impl DbxWorkspace {
 
         let explain_view = cx.new(|_| ExplainPlanView::new(theme));
         let _explain_sub = cx.subscribe(&explain_view, |this, _ev, ev: &ExplainViewEvent, cx| {
-            if matches!(ev, ExplainViewEvent::Close) {
-                this.bottom_mode = BottomPaneMode::DataGrid;
-                cx.notify();
+            match ev {
+                ExplainViewEvent::RunAnalyze(analyze) => {
+                    this.run_active_explain_with_analyze(*analyze, cx);
+                }
+                ExplainViewEvent::Close => {
+                    this.bottom_mode = BottomPaneMode::DataGrid;
+                    cx.notify();
+                }
             }
         });
         let chart_view = cx.new(|_| QueryChartView::new(theme));
@@ -318,6 +436,7 @@ impl DbxWorkspace {
                 }
             });
 
+        let manual_tx_mode = !prefs.auto_commit;
         let mut workspace = Self {
             theme_mode,
             accent,
@@ -325,7 +444,14 @@ impl DbxWorkspace {
             prefs,
             focus_handle: cx.focus_handle(),
             more_menu_open: false,
+            zen_mode: false,
             toast_message: None,
+            context_menu: None,
+            safety_modal: None,
+            param_modal: None,
+            manual_tx_mode,
+            manual_tx_session_id: None,
+            unlocked_until: HashMap::new(),
             sidebar_collapsed: false,
             sidebar_width: 256.0,
             editor_height: 210.0,
@@ -336,6 +462,7 @@ impl DbxWorkspace {
             _group_rename_sub,
             delete_group_confirm: None,
             connections: Vec::new(),
+            connected_ids: HashSet::new(),
             active_connection_id: None,
             expanded_connections: HashSet::new(),
             databases: Vec::new(),
@@ -343,6 +470,7 @@ impl DbxWorkspace {
             schemas: Vec::new(),
             active_schema: None,
             tables: Vec::new(),
+            schema_objects: SchemaObjectsSnapshot::default(),
             tables_group_expanded: true,
             views_group_expanded: false,
             expanded_tables: HashSet::new(),
@@ -355,6 +483,7 @@ impl DbxWorkspace {
             _welcome_sub,
             show_welcome: true,
             tabs: Vec::new(),
+            closed_sql_tabs: Vec::new(),
             active_tab_index: 0,
             next_tab_id: 1,
             bottom_mode: BottomPaneMode::DataGrid,
@@ -378,17 +507,26 @@ impl DbxWorkspace {
         workspace
     }
 
+    fn resolve_theme_from_prefs(mode: ThemeMode, prefs: &GpuiWorkspacePrefs) -> DbxTheme {
+        let os_dark = false;
+        DbxTheme::resolve(
+            mode,
+            os_dark,
+            UiPalette::from_key(&prefs.ui_palette),
+            CornerStyle::from_key(&prefs.corner_style),
+            LayoutMode::from_key(&prefs.layout_mode),
+            EditorThemeId::from_key(&prefs.editor_theme),
+            prefs.ui_scale_pct,
+        )
+    }
+
     fn load_saved_appearance(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<DbxCoreGlobal>().state.clone();
         let task = Tokio::spawn(cx, async move { load_settings_bundle(&state).await });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok((_desktop, appearance))) = task.await {
                 if let Some(mode_str) = appearance.theme_mode {
-                    let target_mode = if mode_str.eq_ignore_ascii_case("dark") {
-                        ThemeMode::Dark
-                    } else {
-                        ThemeMode::Light
-                    };
+                    let target_mode = ThemeMode::from_key(&mode_str);
                     let _ = this.update(cx, |ws, cx| {
                         if ws.theme_mode != target_mode {
                             ws.apply_theme_mode(target_mode, cx);
@@ -403,18 +541,44 @@ impl DbxWorkspace {
     fn sync_welcome(&self, cx: &mut Context<Self>) {
         let data_dir = cx.global::<DbxCoreGlobal>().data_dir.clone();
         let history = load_recent_history(&data_dir, 20);
+        let saved = load_saved_sql_files(&data_dir);
         let conns = self.connections.clone();
         let active_id = self.active_connection_id.clone();
-        self.welcome_view
-            .update(cx, |w, cx| w.sync_state(conns, active_id, history, cx));
+        let connected = self.connected_ids.clone();
+        let mode = self.prefs.welcome_page_mode.clone();
+        self.welcome_view.update(cx, |w, cx| {
+            w.sync_state(conns, active_id, history, cx);
+            w.sync_extended_state(connected, saved, mode, cx);
+        });
+    }
+
+    fn sync_bookmarks_to_dock(&self, cx: &mut Context<Self>) {
+        let mut items = Vec::new();
+        for tab in &self.tabs {
+            if let TabContent::Sql { editor, .. } = &tab.content {
+                let ed = editor.read(cx);
+                for (line, preview) in ed.bookmarks() {
+                    items.push(BookmarkItem {
+                        tab_id: tab.id as u64,
+                        tab_title: tab.title.to_string(),
+                        line,
+                        preview,
+                    });
+                }
+            }
+        }
+        self.right_dock
+            .update(cx, |d, cx| d.set_bookmarks(items, cx));
     }
 
     fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toast_message = Some(msg.into());
+        let text = msg.into();
+        self.toast_message = Some(text.clone());
+        self.status_message = text;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_secs(3))
+                .timer(Duration::from_secs(3))
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 ws.toast_message = None;
@@ -429,6 +593,7 @@ impl DbxWorkspace {
         let group = ConnectionGroup {
             id: id.clone(),
             name: "New Group".to_string(),
+            color: None,
             connection_ids: Vec::new(),
             expanded: true,
         };
@@ -506,8 +671,9 @@ impl DbxWorkspace {
     ) {
         self.theme_mode = mode;
         self.accent = accent;
-        self.theme = DbxTheme::for_mode_and_accent(mode, accent);
+        self.theme = Self::resolve_theme_from_prefs(mode, &self.prefs);
         let theme = self.theme;
+        let prefs = self.prefs.clone();
         self.sidebar_filter_input
             .update(cx, |f, cx| f.set_theme(theme, cx));
         self.group_rename_input
@@ -521,14 +687,41 @@ impl DbxWorkspace {
         for tab in &self.tabs {
             match &tab.content {
                 TabContent::TableData { grid, .. } => {
-                    grid.update(cx, |g, cx| g.set_theme(theme, cx));
+                    grid.update(cx, |g, cx| {
+                        g.set_theme(theme, cx);
+                        g.set_colorize_types(prefs.cell_color_coding, cx);
+                    });
                 }
                 TabContent::Sql { editor, grid, .. } => {
-                    editor.update(cx, |e, cx| e.set_theme(theme, cx));
-                    grid.update(cx, |g, cx| g.set_theme(theme, cx));
+                    editor.update(cx, |e, cx| {
+                        e.set_theme(theme, cx);
+                        e.apply_editor_options(
+                            &prefs.editor_font_family,
+                            prefs.editor_font_size as f32,
+                            prefs.show_line_numbers,
+                            prefs.word_wrap,
+                            prefs.sql_uppercase_keywords,
+                            prefs.sql_indent_spaces,
+                            cx,
+                        );
+                    });
+                    grid.update(cx, |g, cx| {
+                        g.set_theme(theme, cx);
+                        g.set_colorize_types(prefs.cell_color_coding, cx);
+                    });
                 }
-                TabContent::Redis { view } => view.update(cx, |v, cx| v.set_theme(theme, cx)),
+                TabContent::Redis { view } => view.update(cx, |v, cx| {
+                    v.set_theme(theme, cx);
+                    v.set_block_dangerous(prefs.block_dangerous_redis_commands);
+                }),
                 TabContent::Mongo { view } => view.update(cx, |v, cx| v.set_theme(theme, cx)),
+                TabContent::Elasticsearch { view } => {
+                    view.update(cx, |v, cx| v.set_theme(theme, cx))
+                }
+                TabContent::Mq { view } => view.update(cx, |v, cx| v.set_theme(theme, cx)),
+                TabContent::ObjectBrowser { view, .. } => {
+                    view.update(cx, |v, cx| v.set_theme(theme, cx))
+                }
                 TabContent::Transfer { view } => view.update(cx, |v, cx| v.set_theme(theme, cx)),
                 TabContent::Diff { view, .. } => view.update(cx, |v, cx| v.set_theme(theme, cx)),
                 TabContent::Diagram { view } => view.update(cx, |v, cx| v.set_theme(theme, cx)),
@@ -548,14 +741,26 @@ impl DbxWorkspace {
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let next = self.theme_mode.toggle();
+        let next = self.theme_mode.cycle();
         self.apply_theme_mode(next, cx);
+        self.show_toast(format!("Theme: {}", next.label()), cx);
     }
 
     fn active_connection(&self) -> Option<&ConnectionConfig> {
         self.active_connection_id
             .as_ref()
             .and_then(|id| self.connections.iter().find(|c| &c.id == id))
+    }
+
+    fn is_connection_unlocked(&self, connection_id: &str) -> Option<u64> {
+        self.unlocked_until.get(connection_id).and_then(|deadline| {
+            let now = Instant::now();
+            if *deadline > now {
+                Some((*deadline - now).as_secs().max(1))
+            } else {
+                None
+            }
+        })
     }
 
     fn sync_schema_to_editors(&self, cx: &mut Context<Self>) {
@@ -576,7 +781,6 @@ impl DbxWorkspace {
         }
     }
 
-    /// Open a dedicated Full-Height Table Data Tab matching Pic 1 (`event_log` tab in DBX main)!
     fn open_table_data_tab(&mut self, table_name: String, cx: &mut Context<Self>) {
         let Some(conn) = self.active_connection().cloned() else {
             return;
@@ -589,6 +793,18 @@ impl DbxWorkspace {
             self.open_mongo_tab(conn.id, db, table_name, cx);
             return;
         }
+        if conn.db_type == DatabaseType::Elasticsearch {
+            self.open_elasticsearch_tab(&conn, table_name, cx);
+            return;
+        }
+        if conn.db_type == DatabaseType::MessageQueue {
+            let ns = self
+                .active_database
+                .clone()
+                .unwrap_or_else(|| "/".to_string());
+            self.open_mq_tab(&conn, ns, cx);
+            return;
+        }
 
         let database = self
             .active_database
@@ -596,7 +812,6 @@ impl DbxWorkspace {
             .unwrap_or_else(|| "main".to_string());
         let schema = self.active_schema.clone();
 
-        // Reuse existing tab if already open for the same table
         if let Some(existing_idx) = self.tabs.iter().position(|t| match &t.content {
             TabContent::TableData {
                 connection_id,
@@ -622,28 +837,47 @@ impl DbxWorkspace {
             self.fetch_table_columns(table_name.clone(), cx);
         }
 
-        let sql = match schema.as_deref() {
-            Some(sc) if !sc.is_empty() && sc != "main" => format!(
-                "SELECT * FROM \"{}\".\"{}\" LIMIT 100;",
-                sc.replace('"', "\"\""),
-                table_name.replace('"', "\"\"")
-            ),
-            _ => format!(
-                "SELECT * FROM \"{}\" LIMIT 100;",
-                table_name.replace('"', "\"\"")
-            ),
-        };
+        let sql = build_table_select_sql(
+            conn.db_type,
+            schema.as_deref(),
+            &table_name,
+            "",
+            "",
+            self.prefs.default_max_rows.min(500),
+            0,
+        );
 
         let theme = self.theme;
+        let cell_colors = self.prefs.cell_color_coding;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let grid = cx.new(|cx| DataGridView::new(theme, cx));
+        let grid = cx.new(|cx| {
+            let mut g = DataGridView::new(theme, cx);
+            g.set_colorize_types(cell_colors, cx);
+            g
+        });
         let _grid_sub = cx.subscribe(&grid, |this, _grid, event: &DataGridEvent, cx| match event {
             DataGridEvent::CommitDml(stmts) => this.commit_grid_dml(stmts.clone(), cx),
             DataGridEvent::Refresh => this.refresh_active_table_tab(cx),
+            DataGridEvent::ApplyServerQuery {
+                where_clause,
+                order_by,
+                limit,
+                offset,
+            } => {
+                this.apply_table_server_query(
+                    where_clause.clone(),
+                    order_by.clone(),
+                    *limit,
+                    *offset,
+                    cx,
+                );
+            }
+            DataGridEvent::RequestExactCount { where_clause } => {
+                this.request_active_table_exact_count(where_clause.clone(), cx);
+            }
             DataGridEvent::Notification(msg) => {
-                this.status_message = SharedString::from(msg.clone());
-                cx.notify();
+                this.show_toast(msg.clone(), cx);
             }
         });
 
@@ -651,6 +885,8 @@ impl DbxWorkspace {
         self.tabs.push(WorkspaceTab {
             id,
             title: SharedString::from(table_name.clone()),
+            pinned: false,
+            dirty: false,
             content: TabContent::TableData {
                 connection_id: conn.id,
                 connection_name: conn.name,
@@ -667,6 +903,95 @@ impl DbxWorkspace {
         self.active_tab_index = self.tabs.len().saturating_sub(1);
         self.show_welcome = false;
         self.refresh_active_table_tab(cx);
+    }
+
+    fn apply_table_server_query(
+        &mut self,
+        where_clause: String,
+        order_by: String,
+        limit: usize,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let db_type = self
+            .active_connection()
+            .map(|c| c.db_type)
+            .unwrap_or(DatabaseType::Sqlite);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            if let TabContent::TableData {
+                schema,
+                table_name,
+                query_sql,
+                ..
+            } = &mut tab.content
+            {
+                *query_sql = build_table_select_sql(
+                    db_type,
+                    schema.as_deref(),
+                    table_name,
+                    &where_clause,
+                    &order_by,
+                    limit,
+                    offset,
+                );
+            }
+        }
+        self.refresh_active_table_tab(cx);
+    }
+
+    fn request_active_table_exact_count(&mut self, where_clause: String, cx: &mut Context<Self>) {
+        let Some((conn_id, db_type, database, schema, table_name, grid)) =
+            self.tabs.get(self.active_tab_index).and_then(|tab| match &tab.content {
+                TabContent::TableData {
+                    connection_id,
+                    database,
+                    schema,
+                    table_name,
+                    grid,
+                    ..
+                } => {
+                    let dt = self
+                        .connections
+                        .iter()
+                        .find(|c| c.id == *connection_id)
+                        .map(|c| c.db_type)
+                        .unwrap_or(DatabaseType::Sqlite);
+                    Some((
+                        connection_id.clone(),
+                        dt,
+                        database.clone(),
+                        schema.clone(),
+                        table_name.clone(),
+                        grid.clone(),
+                    ))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let task = Tokio::spawn(cx, async move {
+            load_exact_row_count(
+                &state,
+                &conn_id,
+                db_type,
+                &database,
+                schema.as_deref(),
+                &table_name,
+                &where_clause,
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(total)) = task.await {
+                let _ = grid.update(cx, |g, cx| g.set_exact_row_count(Some(total), cx));
+                let _ = this.update(cx, |ws, cx| {
+                    ws.show_toast(format!("Exact row count: {total}"), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn refresh_active_table_tab(&mut self, cx: &mut Context<Self>) {
@@ -694,7 +1019,7 @@ impl DbxWorkspace {
             })
         else {
             // If active tab is a SQL tab, re-run its query!
-            self.run_active_query(false, cx);
+            self.run_active_query(false, false, cx);
             return;
         };
 
@@ -774,37 +1099,99 @@ impl DbxWorkspace {
         cx: &mut Context<Self>,
     ) {
         let theme = self.theme;
+        let prefs = self.prefs.clone();
+        let dialect = self
+            .active_connection()
+            .map(sql_dialect_for_config)
+            .unwrap_or(dbx_gpui_ui::SqlDialect::Generic);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
 
         let table_names: Vec<String> = self.tables.iter().map(|t| t.name.clone()).collect();
         let editor = cx.new(|cx| {
             let mut ed = SqlEditorView::new(sql, theme, cx);
+            ed.set_dialect(dialect, cx);
+            ed.apply_editor_options(
+                &prefs.editor_font_family,
+                prefs.editor_font_size as f32,
+                prefs.show_line_numbers,
+                prefs.word_wrap,
+                prefs.sql_uppercase_keywords,
+                prefs.sql_indent_spaces,
+                cx,
+            );
             ed.set_schema_tables(table_names, cx);
             ed
         });
-        let grid = cx.new(|cx| DataGridView::new(theme, cx));
+        let grid = cx.new(|cx| {
+            let mut g = DataGridView::new(theme, cx);
+            g.set_colorize_types(prefs.cell_color_coding, cx);
+            g
+        });
 
-        let _editor_sub = cx.subscribe(&editor, |this, _editor, event: &SqlEditorEvent, cx| {
+        let tab_id_for_dirty = id;
+        let _editor_sub = cx.subscribe(&editor, move |this, _editor, event: &SqlEditorEvent, cx| {
             match event {
-                SqlEditorEvent::RunAtCursor => this.run_active_query(true, cx),
-                SqlEditorEvent::RunAll => this.run_active_query(false, cx),
+                SqlEditorEvent::RunAtCursor => this.run_active_query(true, false, cx),
+                SqlEditorEvent::RunAll => this.run_active_query(false, false, cx),
+                SqlEditorEvent::RunInNewResultTab => this.run_active_query(true, true, cx),
+                SqlEditorEvent::RunStatement(stmt) => {
+                    this.execute_sql_with_guards(stmt.clone(), false, cx);
+                }
+                SqlEditorEvent::Explain => this.run_active_explain(cx),
                 SqlEditorEvent::SaveSql => this.save_active_tab_sql(cx),
-                SqlEditorEvent::Changed => {}
+                SqlEditorEvent::BookmarksChanged(_) => this.sync_bookmarks_to_dock(cx),
+                SqlEditorEvent::ContextMenu(position) => {
+                    this.context_menu = Some((
+                        ContextMenuState {
+                            position: *position,
+                            items: vec![
+                                ContextMenuItem::action("ed-run-cursor", "Run Statement at Cursor")
+                                    .with_shortcut("⌘↵"),
+                                ContextMenuItem::action("ed-run-all", "Run Full Script")
+                                    .with_shortcut("⌥X"),
+                                ContextMenuItem::action("ed-explain", "Explain Query")
+                                    .with_shortcut("⌘E"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::action("ed-format", "Format SQL")
+                                    .with_shortcut("⇧⌘F"),
+                                ContextMenuItem::action("ed-compress", "Compress to One Line"),
+                                ContextMenuItem::action("ed-comment", "Toggle Line Comment")
+                                    .with_shortcut("⌘/"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::action("ed-save", "Save to SQL Library")
+                                    .with_shortcut("⌘S"),
+                            ],
+                        },
+                        ContextMenuTarget::Editor,
+                    ));
+                    cx.notify();
+                }
+                SqlEditorEvent::Changed => {
+                    if let Some(t) = this.tabs.iter_mut().find(|t| t.id == tab_id_for_dirty) {
+                        if !t.dirty {
+                            t.dirty = true;
+                            cx.notify();
+                        }
+                    }
+                }
             }
         });
         let _grid_sub = cx.subscribe(&grid, |this, _grid, event: &DataGridEvent, cx| match event {
             DataGridEvent::CommitDml(stmts) => this.commit_grid_dml(stmts.clone(), cx),
-            DataGridEvent::Refresh => this.run_active_query(false, cx),
+            DataGridEvent::Refresh => this.run_active_query(false, false, cx),
+            DataGridEvent::ApplyServerQuery { .. } => this.run_active_query(false, false, cx),
+            DataGridEvent::RequestExactCount { .. } => {}
             DataGridEvent::Notification(msg) => {
-                this.status_message = SharedString::from(msg.clone());
-                cx.notify();
+                this.show_toast(msg.clone(), cx);
             }
         });
 
         self.tabs.push(WorkspaceTab {
             id,
             title: title.into(),
+            pinned: false,
+            dirty: false,
             content: TabContent::Sql {
                 source_table,
                 editor,
@@ -820,14 +1207,20 @@ impl DbxWorkspace {
 
     fn open_redis_tab(&mut self, conn: &ConnectionConfig, db_index: u32, cx: &mut Context<Self>) {
         let theme = self.theme;
+        let block = self.prefs.block_dangerous_redis_commands;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let view = cx.new(|cx| {
-            RedisBrowserView::new(conn.id.clone(), conn.name.clone(), db_index, theme, cx)
+            let mut v =
+                RedisBrowserView::new(conn.id.clone(), conn.name.clone(), db_index, theme, cx);
+            v.set_block_dangerous(block);
+            v
         });
         self.tabs.push(WorkspaceTab {
             id,
             title: SharedString::from(format!("{} (db{})", conn.name, db_index)),
+            pinned: false,
+            dirty: false,
             content: TabContent::Redis { view },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
@@ -850,7 +1243,134 @@ impl DbxWorkspace {
         self.tabs.push(WorkspaceTab {
             id,
             title,
+            pinned: false,
+            dirty: false,
             content: TabContent::Mongo { view },
+        });
+        self.active_tab_index = self.tabs.len().saturating_sub(1);
+        self.show_welcome = false;
+        cx.notify();
+    }
+
+    fn open_elasticsearch_tab(
+        &mut self,
+        conn: &ConnectionConfig,
+        initial_index: String,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.theme;
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let title = if initial_index.is_empty() {
+            format!("ES: {}", conn.name)
+        } else {
+            format!("ES: {initial_index}")
+        };
+        let view = cx.new(|cx| {
+            ElasticsearchBrowserView::new(
+                conn.id.clone(),
+                conn.name.clone(),
+                initial_index,
+                theme,
+                cx,
+            )
+        });
+        self.tabs.push(WorkspaceTab {
+            id,
+            title: SharedString::from(title),
+            pinned: false,
+            dirty: false,
+            content: TabContent::Elasticsearch { view },
+        });
+        self.active_tab_index = self.tabs.len().saturating_sub(1);
+        self.show_welcome = false;
+        cx.notify();
+    }
+
+    fn open_mq_tab(&mut self, conn: &ConnectionConfig, namespace: String, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        let is_rabbit = is_mq_rabbitmq_config(conn);
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let view = cx.new(|cx| {
+            MqConsoleView::new(
+                conn.id.clone(),
+                conn.name.clone(),
+                is_rabbit,
+                namespace,
+                theme,
+                cx,
+            )
+        });
+        self.tabs.push(WorkspaceTab {
+            id,
+            title: SharedString::from(format!(
+                "{}: {}",
+                if is_rabbit { "RabbitMQ" } else { "Kafka" },
+                conn.name
+            )),
+            pinned: false,
+            dirty: false,
+            content: TabContent::Mq { view },
+        });
+        self.active_tab_index = self.tabs.len().saturating_sub(1);
+        self.show_welcome = false;
+        cx.notify();
+    }
+
+    fn open_object_browser_tab(&mut self, cx: &mut Context<Self>) {
+        self.more_menu_open = false;
+        let theme = self.theme;
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let db = self
+            .active_database
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let schema = self.active_schema.clone().unwrap_or_default();
+        let tables = self.tables.clone();
+        let funcs = self.schema_objects.functions.clone();
+        let seqs = self.schema_objects.sequences.clone();
+        let exts = self.schema_objects.extensions.clone();
+
+        let view = cx.new(|cx| {
+            ObjectBrowserView::new(theme, db.clone(), schema, tables, funcs, seqs, exts, cx)
+        });
+        let _sub = cx.subscribe(&view, |this, _, ev: &ObjectBrowserEvent, cx| match ev {
+            ObjectBrowserEvent::OpenTableData(tbl) => this.open_table_data_tab(tbl.clone(), cx),
+            ObjectBrowserEvent::EditTableStructure(tbl) => this.open_table_structure(tbl.clone(), cx),
+            ObjectBrowserEvent::CreateNewTable => {
+                let sc = this.active_schema.clone().unwrap_or_default();
+                this.structure_view
+                    .update(cx, |sv, cx| sv.start_create_table(sc, cx));
+                this.bottom_mode = BottomPaneMode::StructureDdl;
+                if this.tabs.is_empty() || this.show_welcome {
+                    let idx = this.next_tab_id;
+                    this.add_sql_tab(format!("New Table {idx}"), None, "", cx);
+                }
+                cx.notify();
+            }
+            ObjectBrowserEvent::ViewObjectDdl { name, .. } => {
+                this.open_table_structure(name.clone(), cx);
+            }
+            ObjectBrowserEvent::DropTable(tbl) => {
+                this.execute_sql_with_guards(format!("DROP TABLE \"{tbl}\";"), false, cx);
+            }
+            ObjectBrowserEvent::TruncateTable(tbl) => {
+                this.execute_sql_with_guards(format!("TRUNCATE TABLE \"{tbl}\";"), false, cx);
+            }
+            ObjectBrowserEvent::Refresh => {
+                if let Some(db) = this.active_database.clone() {
+                    this.switch_database(db, cx);
+                }
+            }
+        });
+        self.tabs.push(WorkspaceTab {
+            id,
+            title: SharedString::from(format!("Objects ({db})")),
+            pinned: false,
+            dirty: false,
+            content: TabContent::ObjectBrowser { view, _sub },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
         self.show_welcome = false;
@@ -885,6 +1405,8 @@ impl DbxWorkspace {
         self.tabs.push(WorkspaceTab {
             id,
             title: SharedString::from("Data Transfer"),
+            pinned: false,
+            dirty: false,
             content: TabContent::Transfer { view },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
@@ -915,6 +1437,8 @@ impl DbxWorkspace {
         self.tabs.push(WorkspaceTab {
             id,
             title: SharedString::from(title),
+            pinned: false,
+            dirty: false,
             content: TabContent::Diff { view, _sub },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
@@ -944,6 +1468,8 @@ impl DbxWorkspace {
         self.tabs.push(WorkspaceTab {
             id,
             title: SharedString::from(format!("ER Diagram ({db})")),
+            pinned: false,
+            dirty: false,
             content: TabContent::Diagram { view },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
@@ -975,7 +1501,9 @@ impl DbxWorkspace {
         });
         self.tabs.push(WorkspaceTab {
             id,
-            title: SharedString::from("Admin & Hub"),
+            title: SharedString::from("Admin Hub"),
+            pinned: false,
+            dirty: false,
             content: TabContent::Admin { view, _sub },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
@@ -991,11 +1519,43 @@ impl DbxWorkspace {
             ConnectionModalEvent::Saved {
                 config,
                 all_connections,
+                connect_after,
             } => {
                 this.connections = all_connections.clone();
                 this.connection_modal = None;
                 this.sync_welcome(cx);
-                this.select_connection(config.clone(), cx);
+                if *connect_after {
+                    this.select_connection(config.clone(), cx);
+                } else {
+                    this.show_toast(format!("Saved connection '{}'", config.name), cx);
+                }
+            }
+            ConnectionModalEvent::Close => {
+                this.connection_modal = None;
+                cx.notify();
+            }
+        });
+        self.connection_modal = Some((modal, sub));
+        cx.notify();
+    }
+
+    fn open_connection_modal_for_engine_key(&mut self, engine_key: &str, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        let modal = cx.new(|cx| ConnectionModalView::new_for_engine_key(engine_key, theme, cx));
+        let sub = cx.subscribe(&modal, |this, _m, ev: &ConnectionModalEvent, cx| match ev {
+            ConnectionModalEvent::Saved {
+                config,
+                all_connections,
+                connect_after,
+            } => {
+                this.connections = all_connections.clone();
+                this.connection_modal = None;
+                this.sync_welcome(cx);
+                if *connect_after {
+                    this.select_connection(config.clone(), cx);
+                } else {
+                    this.show_toast(format!("Saved connection '{}'", config.name), cx);
+                }
             }
             ConnectionModalEvent::Close => {
                 this.connection_modal = None;
@@ -1029,6 +1589,7 @@ impl DbxWorkspace {
             } => {
                 this.prefs = prefs.clone();
                 this.apply_theme_and_accent(*theme_mode, *accent, cx);
+                this.sync_welcome(cx);
                 this.show_toast("Settings applied", cx);
             }
             SettingsEvent::Close => {
@@ -1041,6 +1602,8 @@ impl DbxWorkspace {
         self.tabs.push(WorkspaceTab {
             id,
             title: SharedString::from("Settings"),
+            pinned: false,
+            dirty: false,
             content: TabContent::Settings { view, _sub },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
@@ -1052,6 +1615,18 @@ impl DbxWorkspace {
         if idx >= self.tabs.len() {
             return;
         }
+        if self.tabs[idx].pinned {
+            self.show_toast("Unpin tab before closing", cx);
+            return;
+        }
+        if let TabContent::Sql { editor, .. } = &self.tabs[idx].content {
+            let sql = editor.read(cx).text().to_string();
+            let title = self.tabs[idx].title.to_string();
+            self.closed_sql_tabs.push((title, sql));
+            if self.closed_sql_tabs.len() > 20 {
+                self.closed_sql_tabs.remove(0);
+            }
+        }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.active_tab_index = 0;
@@ -1060,7 +1635,15 @@ impl DbxWorkspace {
         } else if self.active_tab_index >= self.tabs.len() {
             self.active_tab_index = self.tabs.len().saturating_sub(1);
         }
+        self.sync_bookmarks_to_dock(cx);
         cx.notify();
+    }
+
+    fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some((title, sql)) = self.closed_sql_tabs.pop() {
+            self.add_sql_tab(title, None, &sql, cx);
+            self.show_toast("Reopened closed SQL tab", cx);
+        }
     }
 
     fn load_sql_into_active_tab(
@@ -1099,11 +1682,16 @@ impl DbxWorkspace {
             ConnectionModalEvent::Saved {
                 config,
                 all_connections,
+                connect_after,
             } => {
                 this.connections = all_connections.clone();
                 this.connection_modal = None;
                 this.sync_welcome(cx);
-                this.select_connection(config.clone(), cx);
+                if *connect_after {
+                    this.select_connection(config.clone(), cx);
+                } else {
+                    this.show_toast(format!("Saved connection '{}'", config.name), cx);
+                }
             }
             ConnectionModalEvent::Close => {
                 this.connection_modal = None;
@@ -1118,115 +1706,144 @@ impl DbxWorkspace {
         self.more_menu_open = false;
         let mut entries = Vec::new();
         for conn in &self.connections {
-            entries.push(QuickOpenEntry {
-                title: conn.name.clone(),
-                subtitle: format!("{} • {}", Self::db_type_short(conn.db_type), conn.host),
-                category: "CONN",
-                action: QuickOpenAction::SelectConnection(conn.id.clone()),
-            });
+            let eng = v1_engine_for_config(conn).label;
+            entries.push(QuickOpenEntry::simple(
+                conn.name.clone(),
+                format!("{eng} • {}", conn.host),
+                "Connection",
+                QuickOpenAction::SelectConnection(conn.id.clone()),
+            ));
         }
         for table in &self.tables {
-            entries.push(QuickOpenEntry {
-                title: table.name.clone(),
-                subtitle: format!(
+            let is_view = table.table_type.to_ascii_uppercase().contains("VIEW");
+            entries.push(QuickOpenEntry::simple(
+                table.name.clone(),
+                format!(
                     "{} ({})",
                     self.active_database.as_deref().unwrap_or("main"),
                     table.table_type
                 ),
-                category: "TABLE",
-                action: QuickOpenAction::OpenTable(table.name.clone()),
-            });
+                if is_view { "View" } else { "Table" },
+                QuickOpenAction::OpenTable(table.name.clone()),
+            ));
         }
         for saved in self.right_dock.read(cx).saved_sql() {
             entries.push(QuickOpenEntry {
                 title: saved.name.clone(),
                 subtitle: saved.database.clone(),
-                category: "SQL",
+                category: "Saved SQL",
+                preview: saved.sql.clone(),
                 action: QuickOpenAction::LoadSavedSql {
                     name: saved.name.clone(),
                     sql: saved.sql.clone(),
                 },
             });
         }
+        let data_dir = cx.global::<DbxCoreGlobal>().data_dir.clone();
+        for h in load_recent_history(&data_dir, 12) {
+            let preview_line: String = h.sql.replace('\n', " ").chars().take(60).collect();
+            entries.push(QuickOpenEntry {
+                title: preview_line,
+                subtitle: format!("{} • {}ms", h.connection_name, h.execution_time_ms),
+                category: "History",
+                preview: h.sql.clone(),
+                action: QuickOpenAction::LoadSavedSql {
+                    name: "From History".to_string(),
+                    sql: h.sql,
+                },
+            });
+        }
         entries.extend([
-            QuickOpenEntry {
-                title: "New Database Connection".to_string(),
-                subtitle: "⌘N".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::NewConnection,
-            },
-            QuickOpenEntry {
-                title: "New SQL Query Tab".to_string(),
-                subtitle: "⌘T".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::NewTab,
-            },
-            QuickOpenEntry {
-                title: "Data Transfer / Export Excel / Import SQL".to_string(),
-                subtitle: "CSV, JSON, SQL, XLSX, Cross-DB".to_string(),
-                category: "TOOL",
-                action: QuickOpenAction::OpenTransfer,
-            },
-            QuickOpenEntry {
-                title: "Schema Diff & Migration DDL".to_string(),
-                subtitle: "Compare two databases".to_string(),
-                category: "TOOL",
-                action: QuickOpenAction::OpenSchemaDiff,
-            },
-            QuickOpenEntry {
-                title: "Data Compare & Sync DML".to_string(),
-                subtitle: "Compare two tables row-by-row".to_string(),
-                category: "TOOL",
-                action: QuickOpenAction::OpenDataCompare,
-            },
-            QuickOpenEntry {
-                title: "Visual ER Diagram Canvas".to_string(),
-                subtitle: "Auto-layout entities & relationships".to_string(),
-                category: "TOOL",
-                action: QuickOpenAction::OpenErDiagram,
-            },
-            QuickOpenEntry {
-                title: "DB Admin, Global Search & Middleware Hub".to_string(),
-                subtitle: "Sessions, Roles, Search, Nacos/Consul/etcd".to_string(),
-                category: "TOOL",
-                action: QuickOpenAction::OpenAdminHub,
-            },
-            QuickOpenEntry {
-                title: "Open Settings".to_string(),
-                subtitle: "⌘,".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::OpenSettings,
-            },
-            QuickOpenEntry {
-                title: "Show Welcome Dashboard".to_string(),
-                subtitle: "Home".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::ShowWelcome,
-            },
-            QuickOpenEntry {
-                title: "Toggle Left Sidebar".to_string(),
-                subtitle: "⌘B".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::ToggleSidebar,
-            },
-            QuickOpenEntry {
-                title: "Toggle History & Saved SQL Dock".to_string(),
-                subtitle: "⇧⌘H".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::ToggleRightDock,
-            },
-            QuickOpenEntry {
-                title: "Toggle Light / Dark Theme".to_string(),
-                subtitle: format!("Current: {}", self.theme_mode.label()),
-                category: "CMD",
-                action: QuickOpenAction::ToggleTheme,
-            },
-            QuickOpenEntry {
-                title: "Open Demo SQLite Playground".to_string(),
-                subtitle: "Seeds users, products & 2,500 orders".to_string(),
-                category: "CMD",
-                action: QuickOpenAction::OpenDemoSqlite,
-            },
+            QuickOpenEntry::simple(
+                "New Database Connection",
+                "⌘N",
+                "Command",
+                QuickOpenAction::NewConnection,
+            ),
+            QuickOpenEntry::simple(
+                "New SQL Query Tab",
+                "⌘T",
+                "Command",
+                QuickOpenAction::NewTab,
+            ),
+            QuickOpenEntry::simple(
+                "Object Browser (Tables, Views, Routines, Sequences)",
+                "Browse schema objects",
+                "Tool",
+                QuickOpenAction::OpenObjectBrowser,
+            ),
+            QuickOpenEntry::simple(
+                "Data Transfer / Export Excel / Import SQL",
+                "CSV, JSON, SQL, XLSX, Cross-DB",
+                "Tool",
+                QuickOpenAction::OpenTransfer,
+            ),
+            QuickOpenEntry::simple(
+                "Schema Diff & Migration DDL",
+                "Compare two databases",
+                "Tool",
+                QuickOpenAction::OpenSchemaDiff,
+            ),
+            QuickOpenEntry::simple(
+                "Data Compare & Sync DML",
+                "Compare two tables row-by-row",
+                "Tool",
+                QuickOpenAction::OpenDataCompare,
+            ),
+            QuickOpenEntry::simple(
+                "Visual ER Diagram Canvas",
+                "Draggable entities, FK & inferred edges, Mermaid/DBML/SVG",
+                "Tool",
+                QuickOpenAction::OpenErDiagram,
+            ),
+            QuickOpenEntry::simple(
+                "Server Admin Hub (Dashboard, Process List, Users)",
+                "Live server metrics, kill sessions, roles",
+                "Tool",
+                QuickOpenAction::OpenAdminHub,
+            ),
+            QuickOpenEntry::simple(
+                "Open Settings",
+                "⌘,",
+                "Command",
+                QuickOpenAction::OpenSettings,
+            ),
+            QuickOpenEntry::simple(
+                "Toggle Zen Mode",
+                "⇧⌘F12",
+                "Command",
+                QuickOpenAction::ToggleZenMode,
+            ),
+            QuickOpenEntry::simple(
+                "Show Welcome Dashboard",
+                "Home",
+                "Command",
+                QuickOpenAction::ShowWelcome,
+            ),
+            QuickOpenEntry::simple(
+                "Toggle Left Sidebar",
+                "⌘B",
+                "Command",
+                QuickOpenAction::ToggleSidebar,
+            ),
+            QuickOpenEntry::simple(
+                "Toggle Right Dock (History / Saved / Files / Bookmarks)",
+                "⇧⌘H",
+                "Command",
+                QuickOpenAction::ToggleRightDock,
+            ),
+            QuickOpenEntry::simple(
+                "Cycle Theme Mode (Light / Dark / System)",
+                format!("Current: {}", self.theme_mode.label()),
+                "Command",
+                QuickOpenAction::ToggleTheme,
+            ),
+            QuickOpenEntry::simple(
+                "Open Demo SQLite Playground",
+                "Seeds users, products & 2,500 orders",
+                "Command",
+                QuickOpenAction::OpenDemoSqlite,
+            ),
         ]);
 
         let theme = self.theme;
@@ -1241,6 +1858,7 @@ impl DbxWorkspace {
                         }
                     }
                     QuickOpenAction::OpenTable(tbl) => this.open_table_data_tab(tbl, cx),
+                    QuickOpenAction::OpenTableStructure(tbl) => this.open_table_structure(tbl, cx),
                     QuickOpenAction::LoadSavedSql { name, sql } => {
                         this.load_sql_into_active_tab(Some(name), &sql, cx);
                     }
@@ -1265,6 +1883,10 @@ impl DbxWorkspace {
                         this.sidebar_collapsed = !this.sidebar_collapsed;
                         cx.notify();
                     }
+                    QuickOpenAction::ToggleZenMode => {
+                        this.zen_mode = !this.zen_mode;
+                        cx.notify();
+                    }
                     QuickOpenAction::OpenTransfer => {
                         this.open_transfer_tab(TransferSubTab::Export, cx);
                     }
@@ -1276,8 +1898,9 @@ impl DbxWorkspace {
                     }
                     QuickOpenAction::OpenErDiagram => this.open_diagram_tab(cx),
                     QuickOpenAction::OpenAdminHub => {
-                        this.open_admin_tab(AdminSubTab::Sessions, cx);
+                        this.open_admin_tab(AdminSubTab::Dashboard, cx);
                     }
+                    QuickOpenAction::OpenObjectBrowser => this.open_object_browser_tab(cx),
                 }
             }
             QuickOpenEvent::Close => {
@@ -1418,6 +2041,7 @@ impl DbxWorkspace {
             Ok(Ok((config, snapshot))) => {
                 let _ = this.update(cx, |ws, cx| {
                     ws.connecting = false;
+                    ws.connected_ids.insert(config.id.clone());
                     ws.active_connection_id = Some(config.id.clone());
                     ws.expanded_connections.insert(config.id.clone());
                     ws.databases = snapshot.databases;
@@ -1425,6 +2049,7 @@ impl DbxWorkspace {
                     ws.schemas = snapshot.schemas;
                     ws.active_schema = snapshot.active_schema.clone();
                     ws.tables = snapshot.tables;
+                    ws.schema_objects = snapshot.objects;
                     ws.tables_group_expanded = true;
                     ws.expanded_tables.clear();
                     ws.table_columns.clear();
@@ -1446,7 +2071,22 @@ impl DbxWorkspace {
                                 cx,
                             );
                         }
+                    } else if config.db_type == DatabaseType::Elasticsearch {
+                        let first_idx = ws
+                            .tables
+                            .first()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
+                        ws.open_elasticsearch_tab(&config, first_idx, cx);
+                    } else if config.db_type == DatabaseType::MessageQueue {
+                        ws.open_mq_tab(&config, snapshot.active_database.clone(), cx);
                     } else {
+                        let dialect = sql_dialect_for_config(&config);
+                        for tab in &ws.tabs {
+                            if let TabContent::Sql { editor, .. } = &tab.content {
+                                editor.update(cx, |ed, cx| ed.set_dialect(dialect, cx));
+                            }
+                        }
                         ws.sync_schema_to_editors(cx);
                         ws.preload_columns_for_first_tables(cx);
                     }
@@ -1465,6 +2105,51 @@ impl DbxWorkspace {
                 });
             }
             Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn disconnect_connection_by_id(&mut self, conn_id: String, cx: &mut Context<Self>) {
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        self.connected_ids.remove(&conn_id);
+        self.expanded_connections.remove(&conn_id);
+        self.unlocked_until.remove(&conn_id);
+        if self.active_connection_id.as_deref() == Some(conn_id.as_str()) {
+            self.active_connection_id = None;
+            self.databases.clear();
+            self.schemas.clear();
+            self.tables.clear();
+            self.table_columns.clear();
+            self.manual_tx_session_id = None;
+        }
+        let cid = conn_id.clone();
+        let task = Tokio::spawn(cx, async move {
+            disconnect_connection(&state, &cid).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.sync_welcome(cx);
+                ws.show_toast("Disconnected", cx);
+            });
+        })
+        .detach();
+    }
+
+    fn duplicate_connection_by_id(&mut self, conn_id: String, cx: &mut Context<Self>) {
+        let Some(src) = self.connections.iter().find(|c| c.id == conn_id).cloned() else {
+            return;
+        };
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let task = Tokio::spawn(cx, async move { duplicate_connection_config(&state, &src).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok((cloned, all))) = task.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.connections = all;
+                    ws.sync_welcome(cx);
+                    ws.show_toast(format!("Duplicated '{}'", cloned.name), cx);
+                });
+            }
         })
         .detach();
     }
@@ -1748,14 +2433,24 @@ impl DbxWorkspace {
             })
             .unwrap_or_default();
 
+        let dialect = self
+            .active_connection()
+            .map(|c| dialect_key_for_db_type(c.db_type).to_string())
+            .unwrap_or_else(|| "generic".to_string());
+
         EditableTableContext {
             schema: parsed_schema.or_else(|| self.active_schema.clone()),
             table_name: inferred_table,
             primary_keys,
+            dialect,
         }
     }
 
     fn run_active_explain(&mut self, cx: &mut Context<Self>) {
+        self.run_active_explain_with_analyze(false, cx);
+    }
+
+    fn run_active_explain_with_analyze(&mut self, analyze: bool, cx: &mut Context<Self>) {
         let Some(conn) = self.active_connection().cloned() else {
             return;
         };
@@ -1783,13 +2478,14 @@ impl DbxWorkspace {
         cx.notify();
 
         let task = Tokio::spawn(cx, async move {
-            execute_explain_sql(
+            execute_explain_sql_with_analyze(
                 &state,
                 &conn.id,
                 conn.db_type,
                 &database,
                 schema.as_deref(),
                 &sql,
+                analyze,
             )
             .await
         });
@@ -1806,36 +2502,71 @@ impl DbxWorkspace {
         .detach();
     }
 
-    fn run_active_query(&mut self, at_cursor: bool, cx: &mut Context<Self>) {
-        let Some(connection_id) = self.active_connection_id.clone() else {
-            self.status_message = SharedString::from("Select a connection first");
-            cx.notify();
+    fn toggle_manual_tx(&mut self, cx: &mut Context<Self>) {
+        if self.manual_tx_mode {
+            if self.manual_tx_session_id.is_some() {
+                self.rollback_manual_tx(cx);
+            }
+            self.manual_tx_mode = false;
+            self.show_toast("Switched to Auto-Commit (Tx:A)", cx);
+        } else {
+            self.manual_tx_mode = true;
+            self.show_toast("Manual Transaction mode enabled (Tx:M)", cx);
+        }
+        cx.notify();
+    }
+
+    fn commit_manual_tx(&mut self, cx: &mut Context<Self>) {
+        let Some(tx_id) = self.manual_tx_session_id.take() else {
+            self.show_toast("No active transaction to commit", cx);
             return;
         };
-        let conn_name = self
-            .active_connection()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| connection_id.clone());
-        let db_type = self
-            .active_connection()
-            .map(|c| c.db_type)
-            .unwrap_or(DatabaseType::Sqlite);
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let task = Tokio::spawn(cx, async move { commit_manual_transaction(&state, &tx_id).await });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(_)) => {
+                let _ = this.update(cx, |ws, cx| ws.show_toast("Transaction committed", cx));
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |ws, cx| ws.show_toast(format!("Commit failed: {err}"), cx));
+            }
+            Err(_) => {}
+        })
+        .detach();
+    }
 
-        let Some((full_sql, cursor_offset, grid, source_table)) =
+    fn rollback_manual_tx(&mut self, cx: &mut Context<Self>) {
+        let Some(tx_id) = self.manual_tx_session_id.take() else {
+            self.show_toast("No active transaction to roll back", cx);
+            return;
+        };
+        let state = cx.global::<DbxCoreGlobal>().state.clone();
+        let task = Tokio::spawn(cx, async move { rollback_manual_transaction(&state, &tx_id).await });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(_)) => {
+                let _ = this.update(cx, |ws, cx| ws.show_toast("Transaction rolled back", cx));
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |ws, cx| ws.show_toast(format!("Rollback failed: {err}"), cx));
+            }
+            Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn run_active_query(&mut self, at_cursor: bool, new_result_tab: bool, cx: &mut Context<Self>) {
+        let Some(conn) = self.active_connection().cloned() else {
+            self.show_toast("Select a connection first", cx);
+            return;
+        };
+        let Some((full_sql, selected_text, cursor_offset)) =
             self.tabs.get(self.active_tab_index).and_then(|tab| {
-                if let TabContent::Sql {
-                    editor,
-                    grid,
-                    source_table,
-                    ..
-                } = &tab.content
-                {
+                if let TabContent::Sql { editor, .. } = &tab.content {
                     let ed = editor.read(cx);
                     Some((
                         ed.text().to_string(),
+                        ed.selected_text(),
                         ed.cursor_byte_offset(),
-                        grid.clone(),
-                        source_table.clone(),
                     ))
                 } else {
                     None
@@ -1845,14 +2576,140 @@ impl DbxWorkspace {
             return;
         };
 
-        let sql = if at_cursor {
-            extract_statement_at_cursor(&full_sql, cursor_offset, db_type)
+        let sql = if let Some(sel) = selected_text.filter(|s| !s.trim().is_empty()) {
+            sel.trim().to_string()
+        } else if at_cursor {
+            extract_statement_at_cursor(&full_sql, cursor_offset, conn.db_type)
         } else {
             full_sql.trim().to_string()
         };
         if sql.is_empty() {
             return;
         }
+
+        // Check for named SQL parameters (:param / ${param})
+        let params = extract_sql_parameters(&sql);
+        if !params.is_empty() {
+            let theme = self.theme;
+            let fields = params
+                .into_iter()
+                .map(|p| {
+                    let inp = cx.new(|cx| {
+                        TextFieldView::new(
+                            SharedString::from(format!("param-{p}")),
+                            format!("Value for :{p}"),
+                            theme,
+                            cx,
+                        )
+                        .with_monospace(true)
+                    });
+                    (p, inp)
+                })
+                .collect();
+            self.param_modal = Some(ParamPromptModal {
+                raw_sql: sql,
+                new_result_tab,
+                fields,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.execute_sql_with_guards(sql, new_result_tab, cx);
+    }
+
+    fn execute_sql_with_guards(
+        &mut self,
+        sql: String,
+        new_result_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.active_connection().cloned() else {
+            self.show_toast("Select a connection first", cx);
+            return;
+        };
+        let risk = assess_sql_risk(&sql, conn.db_type);
+
+        // 1. Read-Only Guard with Temporary Unlock (1 min / 5 min)
+        if risk.is_write && conn.read_only && self.is_connection_unlocked(&conn.id).is_none() {
+            self.safety_modal = Some(SafetyConfirmModal {
+                title: SharedString::from("Read-Only Connection"),
+                message: SharedString::from(format!(
+                    "'{}' is marked Read-Only. Unlock writes temporarily for 1 or 5 minutes?",
+                    conn.name
+                )),
+                sql_preview: SharedString::from(sql.clone()),
+                is_readonly_unlock: true,
+                connection_id: conn.id.clone(),
+                action: PendingSafetyAction::RunSql {
+                    sql,
+                    new_result_tab,
+                },
+            });
+            cx.notify();
+            return;
+        }
+
+        // 2. Production / Dangerous SQL Guard
+        if (conn.is_production && risk.is_write) || risk.is_dangerous {
+            let title = if conn.is_production {
+                format!("Production Guard — {}", conn.name)
+            } else {
+                "Dangerous SQL Confirmation".to_string()
+            };
+            let msg = if !risk.reason.is_empty() {
+                risk.reason
+            } else {
+                format!(
+                    "You are about to run a {} statement on production connection '{}'. Confirm to continue.",
+                    risk.risk_label, conn.name
+                )
+            };
+            self.safety_modal = Some(SafetyConfirmModal {
+                title: SharedString::from(title),
+                message: SharedString::from(msg),
+                sql_preview: SharedString::from(sql.clone()),
+                is_readonly_unlock: false,
+                connection_id: conn.id.clone(),
+                action: PendingSafetyAction::RunSql {
+                    sql,
+                    new_result_tab,
+                },
+            });
+            cx.notify();
+            return;
+        }
+
+        self.execute_sql_now(sql, new_result_tab, cx);
+    }
+
+    fn execute_sql_now(&mut self, sql: String, new_result_tab: bool, cx: &mut Context<Self>) {
+        let Some(connection_id) = self.active_connection_id.clone() else {
+            return;
+        };
+        let conn_name = self
+            .active_connection()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| connection_id.clone());
+
+        if new_result_tab {
+            let idx = self.next_tab_id;
+            self.add_sql_tab(format!("Result {idx}"), None, &sql, cx);
+        }
+
+        let Some((grid, source_table)) =
+            self.tabs.get(self.active_tab_index).and_then(|tab| match &tab.content {
+                TabContent::Sql {
+                    grid, source_table, ..
+                } => Some((grid.clone(), source_table.clone())),
+                TabContent::TableData {
+                    grid, table_name, ..
+                } => Some((grid.clone(), Some(table_name.clone()))),
+                _ => None,
+            })
+        else {
+            return;
+        };
 
         if let Some(prev) = self.active_cancel_token.take() {
             prev.cancel();
@@ -1871,6 +2728,9 @@ impl DbxWorkspace {
         let cancel_token = CancellationToken::new();
         self.active_cancel_token = Some(cancel_token.clone());
 
+        let manual_tx = self.manual_tx_mode;
+        let existing_tx_id = self.manual_tx_session_id.clone();
+
         self.bottom_mode = BottomPaneMode::DataGrid;
         grid.update(cx, |g, cx| {
             g.set_executed_sql(sql.clone(), cx);
@@ -1883,20 +2743,41 @@ impl DbxWorkspace {
         let conn_for_task = connection_id.clone();
 
         let tokio_task = Tokio::spawn(cx, async move {
-            execute_sql(
-                &state,
-                &conn_for_task,
-                &db_for_task,
-                schema.as_deref(),
-                &sql_for_task,
-                Some(cancel_token),
-                max_rows,
-            )
-            .await
+            if manual_tx {
+                let tx_id = match existing_tx_id {
+                    Some(id) => id,
+                    None => {
+                        begin_manual_transaction(&state, &conn_for_task, &db_for_task, schema.as_deref())
+                            .await?
+                    }
+                };
+                let res = execute_in_manual_transaction(
+                    &state,
+                    &tx_id,
+                    &sql_for_task,
+                    &db_for_task,
+                    schema.as_deref(),
+                    max_rows,
+                )
+                .await?;
+                Ok::<_, String>((res, Some(tx_id)))
+            } else {
+                let res = execute_sql(
+                    &state,
+                    &conn_for_task,
+                    &db_for_task,
+                    schema.as_deref(),
+                    &sql_for_task,
+                    Some(cancel_token),
+                    max_rows,
+                )
+                .await?;
+                Ok((res, None))
+            }
         });
 
         self.active_query_task = Some(cx.spawn(async move |this, cx| match tokio_task.await {
-            Ok(Ok(result)) => {
+            Ok(Ok((result, new_tx_id))) => {
                 let rows = result.rows.len();
                 let ms = result.execution_time_ms;
                 let affected = result.affected_rows as i64;
@@ -1910,12 +2791,15 @@ impl DbxWorkspace {
                     Some(affected),
                     None,
                 );
-                let updated_history = load_recent_history(&data_dir, 50);
+                let updated_history = load_recent_history(&data_dir, 80);
                 let result_for_chart = result.clone();
                 let _ = grid.update(cx, |g, cx| g.set_result(result, edit_ctx, cx));
                 let _ = this.update(cx, |ws, cx| {
                     ws.active_cancel_token = None;
                     ws.active_query_task = None;
+                    if let Some(tid) = new_tx_id {
+                        ws.manual_tx_session_id = Some(tid);
+                    }
                     ws.chart_view
                         .update(cx, |c, cx| c.set_result(Some(result_for_chart), cx));
                     ws.right_dock
@@ -1936,7 +2820,7 @@ impl DbxWorkspace {
                     None,
                     Some(err.clone()),
                 );
-                let updated_history = load_recent_history(&data_dir, 50);
+                let updated_history = load_recent_history(&data_dir, 80);
                 let _ = grid.update(cx, |g, cx| g.set_error(err.clone(), cx));
                 let _ = this.update(cx, |ws, cx| {
                     ws.active_cancel_token = None;
@@ -1953,8 +2837,44 @@ impl DbxWorkspace {
     }
 
     fn commit_grid_dml(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
-        // Always resolve (connection_id, database, schema) from the active TableData tab itself
-        // so browsing another schema or collapsing the sidebar NEVER corrupts or loses the target!
+        let Some(conn) = self.active_connection().cloned() else {
+            return;
+        };
+        if conn.read_only && self.is_connection_unlocked(&conn.id).is_none() {
+            self.safety_modal = Some(SafetyConfirmModal {
+                title: SharedString::from("Read-Only Connection"),
+                message: SharedString::from(format!(
+                    "'{}' is marked Read-Only. Unlock writes temporarily for 1 or 5 minutes to commit changes?",
+                    conn.name
+                )),
+                sql_preview: SharedString::from(statements.join("\n")),
+                is_readonly_unlock: true,
+                connection_id: conn.id.clone(),
+                action: PendingSafetyAction::CommitDml(statements),
+            });
+            cx.notify();
+            return;
+        }
+        if conn.is_production {
+            self.safety_modal = Some(SafetyConfirmModal {
+                title: SharedString::from(format!("Production Guard — {}", conn.name)),
+                message: SharedString::from(format!(
+                    "Commit {} staged write statement(s) to production connection '{}'?",
+                    statements.len(),
+                    conn.name
+                )),
+                sql_preview: SharedString::from(statements.join("\n")),
+                is_readonly_unlock: false,
+                connection_id: conn.id.clone(),
+                action: PendingSafetyAction::CommitDml(statements),
+            });
+            cx.notify();
+            return;
+        }
+        self.commit_grid_dml_now(statements, cx);
+    }
+
+    fn commit_grid_dml_now(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
         let tab_target = self.tabs.get(self.active_tab_index).and_then(|t| match &t.content {
             TabContent::TableData {
                 connection_id,
@@ -1966,7 +2886,7 @@ impl DbxWorkspace {
                 Some(connection_id.clone()),
                 database.clone(),
                 schema.clone(),
-                grid.clone(),
+                Some(grid.clone()),
             )),
             TabContent::Sql { grid, .. } => Some((
                 self.active_connection_id.clone(),
@@ -1974,36 +2894,36 @@ impl DbxWorkspace {
                     .clone()
                     .unwrap_or_else(|| "main".to_string()),
                 self.active_schema.clone(),
-                grid.clone(),
+                Some(grid.clone()),
             )),
-            _ => None,
+            _ => Some((
+                self.active_connection_id.clone(),
+                self.active_database
+                    .clone()
+                    .unwrap_or_else(|| "main".to_string()),
+                self.active_schema.clone(),
+                None,
+            )),
         });
 
-        let Some((conn_opt, database, schema, grid)) = tab_target else {
+        let Some((conn_opt, database, schema, grid_opt)) = tab_target else {
             return;
         };
         let Some(connection_id) = conn_opt else {
-            grid.update(cx, |g, cx| {
-                g.set_dml_error("Cannot commit: no active connection", cx);
-            });
+            if let Some(grid) = &grid_opt {
+                grid.update(cx, |g, cx| {
+                    g.set_dml_error("Cannot commit: no active connection", cx);
+                });
+            }
             return;
         };
-        if self
-            .connections
-            .iter()
-            .find(|c| c.id == connection_id)
-            .is_some_and(|c| c.read_only)
-        {
-            grid.update(cx, |g, cx| {
-                g.set_dml_error("Connection is Read-Only.", cx);
-            });
-            return;
-        }
 
         let state = cx.global::<DbxCoreGlobal>().state.clone();
         let stmt_count = statements.len();
 
-        grid.update(cx, |g, cx| g.set_committing(true, cx));
+        if let Some(grid) = &grid_opt {
+            grid.update(cx, |g, cx| g.set_committing(true, cx));
+        }
         cx.notify();
 
         let task = Tokio::spawn(cx, async move {
@@ -2020,23 +2940,69 @@ impl DbxWorkspace {
         cx.spawn(async move |this, cx| match task.await {
             Ok(Ok(affected)) => {
                 let msg = format!("Committed {stmt_count} statement(s) ({affected} row(s))");
-                let _ = grid.update(cx, |g, cx| g.set_dml_success(msg.clone(), cx));
+                if let Some(grid) = &grid_opt {
+                    let _ = grid.update(cx, |g, cx| g.set_dml_success(msg.clone(), cx));
+                }
                 let _ = this.update(cx, |ws, cx| {
-                    ws.status_message = SharedString::from(msg);
+                    ws.show_toast(msg, cx);
                     ws.refresh_active_table_tab(cx);
                 });
             }
             Ok(Err(err)) => {
                 let msg = format!("Commit failed: {err}");
-                let _ = grid.update(cx, |g, cx| g.set_dml_error(msg.clone(), cx));
+                if let Some(grid) = &grid_opt {
+                    let _ = grid.update(cx, |g, cx| g.set_dml_error(msg.clone(), cx));
+                }
                 let _ = this.update(cx, |ws, cx| {
-                    ws.status_message = SharedString::from(msg);
-                    cx.notify();
+                    ws.show_toast(msg, cx);
                 });
             }
             Err(_) => {}
         })
         .detach();
+    }
+
+    fn execute_pending_safety_action(
+        &mut self,
+        unlock_secs: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.safety_modal.take() else {
+            return;
+        };
+        let action = modal.action;
+        if let Some(secs) = unlock_secs {
+            let state = cx.global::<DbxCoreGlobal>().state.clone();
+            let cid = modal.connection_id.clone();
+            self.unlocked_until
+                .insert(cid.clone(), Instant::now() + Duration::from_secs(secs));
+            let task = Tokio::spawn(cx, async move {
+                unlock_connection_writes(&state, &cid, secs).await
+            });
+            cx.spawn(async move |this, cx| {
+                let _ = task.await;
+                let _ = this.update(cx, |ws, cx| {
+                    ws.show_toast(format!("Unlocked writes for {} min", secs / 60), cx);
+                    match action {
+                        PendingSafetyAction::RunSql {
+                            sql,
+                            new_result_tab,
+                        } => ws.execute_sql_now(sql, new_result_tab, cx),
+                        PendingSafetyAction::CommitDml(stmts) => ws.commit_grid_dml_now(stmts, cx),
+                    }
+                });
+            })
+            .detach();
+        } else {
+            match action {
+                PendingSafetyAction::RunSql {
+                    sql,
+                    new_result_tab,
+                } => self.execute_sql_now(sql, new_result_tab, cx),
+                PendingSafetyAction::CommitDml(stmts) => self.commit_grid_dml_now(stmts, cx),
+            }
+        }
+        cx.notify();
     }
 
     fn on_mouse_move(
@@ -2083,18 +3049,35 @@ impl DbxWorkspace {
     ) {
         let ks = &event.keystroke;
         if !ks.modifiers.platform {
-            if ks.key == "escape" && self.more_menu_open {
-                self.more_menu_open = false;
+            if ks.key == "escape" {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                } else if self.safety_modal.is_some() {
+                    self.safety_modal = None;
+                } else if self.param_modal.is_some() {
+                    self.param_modal = None;
+                } else if self.more_menu_open {
+                    self.more_menu_open = false;
+                } else if self.zen_mode {
+                    self.zen_mode = false;
+                }
                 cx.notify();
             }
             return;
         }
         match ks.key.to_ascii_lowercase().as_str() {
-            "k" => self.open_quick_open(window, cx),
+            "k" | "p" => self.open_quick_open(window, cx),
             "n" => self.open_connection_modal(None, cx),
+            "t" if ks.modifiers.shift => self.reopen_closed_tab(cx),
             "t" => {
                 let idx = self.next_tab_id;
                 self.add_sql_tab(format!("Query {idx}"), None, "SELECT 1 AS ok;", cx);
+            }
+            "w" => {
+                if !self.show_welcome && !self.tabs.is_empty() {
+                    let idx = self.active_tab_index;
+                    self.close_tab(idx, cx);
+                }
             }
             "," => self.open_settings_tab(cx),
             "b" => {
@@ -2108,6 +3091,32 @@ impl DbxWorkspace {
             "l" if ks.modifiers.shift => {
                 self.toggle_theme(cx);
             }
+            "f12" if ks.modifiers.shift => {
+                self.zen_mode = !self.zen_mode;
+                self.show_toast(
+                    if self.zen_mode {
+                        "Zen Mode enabled (Esc to exit)"
+                    } else {
+                        "Zen Mode disabled"
+                    },
+                    cx,
+                );
+            }
+            "=" | "+" => {
+                self.prefs.ui_scale_pct = (self.prefs.ui_scale_pct + 10).min(175);
+                self.apply_theme_mode(self.theme_mode, cx);
+                self.show_toast(format!("Zoom: {}%", self.prefs.ui_scale_pct), cx);
+            }
+            "-" => {
+                self.prefs.ui_scale_pct = self.prefs.ui_scale_pct.saturating_sub(10).max(75);
+                self.apply_theme_mode(self.theme_mode, cx);
+                self.show_toast(format!("Zoom: {}%", self.prefs.ui_scale_pct), cx);
+            }
+            "0" => {
+                self.prefs.ui_scale_pct = 100;
+                self.apply_theme_mode(self.theme_mode, cx);
+                self.show_toast("Zoom reset to 100%", cx);
+            }
             _ => {}
         }
     }
@@ -2120,10 +3129,119 @@ impl DbxWorkspace {
             DatabaseType::SqlServer => "MSSQL",
             DatabaseType::MongoDb => "Mongo",
             DatabaseType::Redis => "Redis",
-            DatabaseType::DuckDb => "DuckDB",
-            DatabaseType::Oracle => "Oracle",
             DatabaseType::ClickHouse => "CH",
+            DatabaseType::Elasticsearch => "ES",
+            DatabaseType::MessageQueue => "MQ",
             _ => "DB",
+        }
+    }
+
+    fn handle_context_menu_action(&mut self, action_id: SharedString, cx: &mut Context<Self>) {
+        let Some((_, target)) = self.context_menu.take() else {
+            return;
+        };
+        match target {
+            ContextMenuTarget::Tab(idx) => match action_id.as_ref() {
+                "tab-pin" => {
+                    if let Some(t) = self.tabs.get_mut(idx) {
+                        t.pinned = !t.pinned;
+                    }
+                    cx.notify();
+                }
+                "tab-dup" => {
+                    if let Some(t) = self.tabs.get(idx) {
+                        if let TabContent::Sql { editor, .. } = &t.content {
+                            let sql = editor.read(cx).text().to_string();
+                            let title = format!("{} (Copy)", t.title);
+                            self.add_sql_tab(title, None, &sql, cx);
+                        }
+                    }
+                }
+                "tab-close-others" => {
+                    if idx < self.tabs.len() {
+                        let keep_id = self.tabs[idx].id;
+                        self.tabs.retain(|t| t.id == keep_id || t.pinned);
+                        self.active_tab_index = self
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == keep_id)
+                            .unwrap_or(0);
+                        cx.notify();
+                    }
+                }
+                "tab-close-all" => {
+                    self.tabs.retain(|t| t.pinned);
+                    self.active_tab_index = 0;
+                    if self.tabs.is_empty() {
+                        self.show_welcome = true;
+                        self.sync_welcome(cx);
+                    }
+                    cx.notify();
+                }
+                "tab-reopen" => self.reopen_closed_tab(cx),
+                _ => {}
+            },
+            ContextMenuTarget::Connection(cid) => match action_id.as_ref() {
+                "conn-connect" => {
+                    if let Some(c) = self.connections.iter().find(|c| c.id == cid).cloned() {
+                        self.select_connection(c, cx);
+                    }
+                }
+                "conn-disconnect" => self.disconnect_connection_by_id(cid, cx),
+                "conn-edit" => {
+                    if let Some(c) = self.connections.iter().find(|c| c.id == cid).cloned() {
+                        self.open_connection_modal(Some(c), cx);
+                    }
+                }
+                "conn-dup" => self.duplicate_connection_by_id(cid, cx),
+                "conn-query" => {
+                    let idx = self.next_tab_id;
+                    self.add_sql_tab(format!("Query {idx}"), None, "SELECT 1 AS ok;", cx);
+                }
+                "conn-objects" => self.open_object_browser_tab(cx),
+                "conn-dashboard" => self.open_admin_tab(AdminSubTab::Dashboard, cx),
+                "conn-delete" => self.delete_connection(cid, cx),
+                _ => {}
+            },
+            ContextMenuTarget::Table(tbl) => match action_id.as_ref() {
+                "tbl-data" => self.open_table_data_tab(tbl, cx),
+                "tbl-struct" => self.open_table_structure(tbl, cx),
+                "tbl-truncate" => {
+                    self.execute_sql_with_guards(format!("TRUNCATE TABLE \"{tbl}\";"), false, cx)
+                }
+                "tbl-drop" => {
+                    self.execute_sql_with_guards(format!("DROP TABLE \"{tbl}\";"), false, cx)
+                }
+                _ => {}
+            },
+            ContextMenuTarget::Editor => match action_id.as_ref() {
+                "ed-run-cursor" => self.run_active_query(true, false, cx),
+                "ed-run-all" => self.run_active_query(false, false, cx),
+                "ed-explain" => self.run_active_explain(cx),
+                "ed-format" => {
+                    if let Some(tab) = self.tabs.get(self.active_tab_index) {
+                        if let TabContent::Sql { editor, .. } = &tab.content {
+                            editor.update(cx, |ed, cx| ed.format_current_sql(cx));
+                        }
+                    }
+                }
+                "ed-compress" => {
+                    if let Some(tab) = self.tabs.get(self.active_tab_index) {
+                        if let TabContent::Sql { editor, .. } = &tab.content {
+                            editor.update(cx, |ed, cx| ed.compress_current_sql(cx));
+                        }
+                    }
+                }
+                "ed-comment" => {
+                    if let Some(tab) = self.tabs.get(self.active_tab_index) {
+                        if let TabContent::Sql { editor, .. } = &tab.content {
+                            editor.update(cx, |ed, cx| ed.toggle_line_comment(cx));
+                        }
+                    }
+                }
+                "ed-save" => self.save_active_tab_sql(cx),
+                _ => {}
+            },
         }
     }
 }
@@ -2272,23 +3390,36 @@ impl Render for DbxWorkspace {
                     ),
             )
             .child(
-                toolbar_icon_btn("btn-saved-sql", DbxIcon::Bookmark, self.right_dock_open)
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.right_dock
-                            .update(cx, |d, cx| d.set_active_tab(RightDockTab::SavedSql, cx));
-                        this.right_dock_open = !this.right_dock_open;
-                        cx.notify();
-                    })),
+                toolbar_icon_btn(
+                    "btn-saved-sql",
+                    DbxIcon::Bookmark,
+                    self.right_dock_open
+                        && self.right_dock.read(cx).active_tab() == RightDockTab::SavedSql,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    let same = this.right_dock_open
+                        && this.right_dock.read(cx).active_tab() == RightDockTab::SavedSql;
+                    this.right_dock
+                        .update(cx, |d, cx| d.set_active_tab(RightDockTab::SavedSql, cx));
+                    this.right_dock_open = !same;
+                    cx.notify();
+                })),
             )
             .child(
-                toolbar_icon_btn("btn-history", DbxIcon::History, false).on_click(cx.listener(
-                    |this, _ev, _window, cx| {
-                        this.right_dock
-                            .update(cx, |d, cx| d.set_active_tab(RightDockTab::History, cx));
-                        this.right_dock_open = true;
-                        cx.notify();
-                    },
-                )),
+                toolbar_icon_btn(
+                    "btn-history",
+                    DbxIcon::History,
+                    self.right_dock_open
+                        && self.right_dock.read(cx).active_tab() == RightDockTab::History,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    let same = this.right_dock_open
+                        && this.right_dock.read(cx).active_tab() == RightDockTab::History;
+                    this.right_dock
+                        .update(cx, |d, cx| d.set_active_tab(RightDockTab::History, cx));
+                    this.right_dock_open = !same;
+                    cx.notify();
+                })),
             )
             .child(
                 toolbar_icon_btn(
@@ -2342,20 +3473,27 @@ impl Render for DbxWorkspace {
                     .absolute()
                     .top(px(40.0))
                     .left(px(330.0))
-                    .w(px(230.0))
+                    .w(px(240.0))
                     .p(px(5.0))
                     .gap(px(1.0))
-                    .rounded(px(8.0))
+                    .rounded(theme.r_md())
                     .bg(theme.bg_popover)
                     .border_1()
                     .border_color(theme.border)
+                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .child(
-                        menu_item("more-quick-open", DbxIcon::Search, "Quick Open", "⌘K").on_click(
+                        menu_item("more-quick-open", DbxIcon::Search, "Quick Open", "⌘P").on_click(
                             cx.listener(|this, _ev, window, cx| {
                                 this.open_quick_open(window, cx);
                             }),
                         ),
+                    )
+                    .child(
+                        menu_item("more-obj-browser", DbxIcon::Database, "Object Browser", "")
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.open_object_browser_tab(cx);
+                            })),
                     )
                     .child(
                         menu_item("more-sql-file", DbxIcon::Upload, "Import / SQL File", "")
@@ -2383,12 +3521,21 @@ impl Render for DbxWorkspace {
                         ),
                     )
                     .child(
-                        menu_item("more-admin", DbxIcon::Server, "Admin & Middleware Hub", "")
+                        menu_item("more-admin", DbxIcon::Server, "Server Admin Hub", "")
                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_admin_tab(AdminSubTab::Sessions, cx);
+                                this.open_admin_tab(AdminSubTab::Dashboard, cx);
                             })),
                     )
                     .child(div().h(px(1.0)).my(px(3.0)).bg(theme.border_subtle))
+                    .child(
+                        menu_item("more-zen", DbxIcon::Sparkles, "Zen Mode", "⇧⌘F12").on_click(
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.more_menu_open = false;
+                                this.zen_mode = !this.zen_mode;
+                                cx.notify();
+                            }),
+                        ),
+                    )
                     .child(
                         menu_item("more-demo", DbxIcon::Sparkles, "Demo SQLite Playground", "")
                             .on_click(cx.listener(|this, _ev, _window, cx| {
@@ -2446,6 +3593,10 @@ impl Render for DbxWorkspace {
             let conn_select = conn.clone();
             let conn_edit = conn.clone();
             let conn_del = conn.id.clone();
+            let conn_ctx_id = conn.id.clone();
+            let is_connected = self.connected_ids.contains(&conn.id);
+            let is_prod = conn.is_production;
+            let is_ro = conn.read_only;
             let logo_key = db_logo_key_for_config(conn);
 
             tree_col = tree_col.child(
@@ -2457,6 +3608,36 @@ impl Render for DbxWorkspace {
                     .rounded(px(5.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.bg_hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            let mut items = vec![
+                                ContextMenuItem::action("conn-connect", "Connect / Focus"),
+                                ContextMenuItem::action("conn-disconnect", "Disconnect"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::action("conn-query", "New SQL Query"),
+                                ContextMenuItem::action("conn-objects", "Browse Objects"),
+                                ContextMenuItem::action("conn-dashboard", "Server Dashboard"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::action("conn-edit", "Edit Connection"),
+                                ContextMenuItem::action("conn-dup", "Duplicate Connection"),
+                                ContextMenuItem::Separator,
+                                ContextMenuItem::action("conn-delete", "Delete Connection").destructive(),
+                            ];
+                            if !is_connected {
+                                items.remove(1);
+                            }
+                            this.context_menu = Some((
+                                ContextMenuState {
+                                    position: ev.position,
+                                    items,
+                                },
+                                ContextMenuTarget::Connection(conn_ctx_id.clone()),
+                            ));
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.select_connection(conn_select.clone(), cx);
                     }))
@@ -2485,7 +3666,11 @@ impl Render for DbxWorkspace {
                             .overflow_hidden()
                             .child(conn.name.clone()),
                     )
-                    .when(is_active, |el| {
+                    .when(is_prod, |el| el.child(prod_badge(&theme)))
+                    .when(is_ro, |el| {
+                        el.child(readonly_badge(self.is_connection_unlocked(&conn.id), &theme))
+                    })
+                    .when(is_connected, |el| {
                         el.child(div().size(px(6.0)).rounded(px(3.0)).bg(theme.success))
                     })
                     .child(
@@ -2640,29 +3825,51 @@ impl Render for DbxWorkspace {
                     }
                 }
 
-                    // Users & Privileges leaf (exact Pic 1 bottom node!)
+                    // Object Browser & Users & Privileges leaves
                 if conn.db_type != DatabaseType::Redis {
-                    tree_col = tree_col.child(
-                        h_flex()
-                            .id("tree-users-privs")
-                            .h(px(25.0))
-                            .pl(px(22.0))
-                            .pr(px(6.0))
-                            .gap(px(6.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.bg_hover))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_admin_tab(AdminSubTab::UsersRoles, cx);
-                            }))
-                            .child(icon(DbxIcon::Shield, 12.0, theme.info))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child("Users & Privileges"),
-                            ),
-                    );
+                    tree_col = tree_col
+                        .child(
+                            h_flex()
+                                .id("tree-object-browser")
+                                .h(px(25.0))
+                                .pl(px(22.0))
+                                .pr(px(6.0))
+                                .gap(px(6.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.open_object_browser_tab(cx);
+                                }))
+                                .child(icon(DbxIcon::Layers, 12.0, theme.accent))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_secondary)
+                                        .child("Object Browser"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("tree-users-privs")
+                                .h(px(25.0))
+                                .pl(px(22.0))
+                                .pr(px(6.0))
+                                .gap(px(6.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.open_admin_tab(AdminSubTab::UsersRoles, cx);
+                                }))
+                                .child(icon(DbxIcon::Shield, 12.0, theme.info))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_secondary)
+                                        .child("Users & Privileges"),
+                                ),
+                        );
                 }
             }
         }
@@ -2930,13 +4137,19 @@ impl Render for DbxWorkspace {
         for (idx, tab) in self.tabs.iter().enumerate() {
             let is_active = !self.show_welcome && idx == self.active_tab_index;
             let (ic, is_table_green) = tab.tab_icon();
+            let is_pinned = tab.pinned;
+            let title_label = if tab.dirty {
+                SharedString::from(format!("{} *", tab.title))
+            } else {
+                tab.title.clone()
+            };
             tab_bar = tab_bar.child(
                 h_flex()
                     .id(("workspace-tab", tab.id))
                     .h(px(26.0))
                     .px(px(9.0))
                     .gap(px(6.0))
-                    .rounded(px(5.0))
+                    .rounded(theme.r_sm())
                     .cursor_pointer()
                     .bg(if is_active {
                         theme.bg_selected
@@ -2962,11 +4175,52 @@ impl Render for DbxWorkspace {
                         theme.text_secondary
                     })
                     .whitespace_nowrap()
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(idx, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = Some((
+                                ContextMenuState {
+                                    position: ev.position,
+                                    items: vec![
+                                        ContextMenuItem::action(
+                                            "tab-pin",
+                                            if is_pinned { "Unpin Tab" } else { "Pin Tab" },
+                                        ),
+                                        ContextMenuItem::action("tab-dup", "Duplicate SQL Tab"),
+                                        ContextMenuItem::Separator,
+                                        ContextMenuItem::action(
+                                            "tab-close-others",
+                                            "Close Other Tabs",
+                                        ),
+                                        ContextMenuItem::action("tab-close-all", "Close All Tabs"),
+                                        ContextMenuItem::action(
+                                            "tab-reopen",
+                                            "Reopen Closed Tab",
+                                        )
+                                        .with_shortcut("⇧⌘T"),
+                                    ],
+                                },
+                                ContextMenuTarget::Tab(idx),
+                            ));
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.active_tab_index = idx;
                         this.show_welcome = false;
                         cx.notify();
                     }))
+                    .when(is_pinned, |el| {
+                        el.child(div().text_xs().text_color(theme.accent).child("📌"))
+                    })
                     .child(icon(
                         ic,
                         12.0,
@@ -2976,20 +4230,22 @@ impl Render for DbxWorkspace {
                             theme.text_secondary
                         },
                     ))
-                    .child(tab.title.clone())
-                    .child(
-                        div()
-                            .id(("tab-close", tab.id))
-                            .px(px(2.0))
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .hover(move |s| s.text_color(theme.danger))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(idx, cx);
-                            }))
-                            .child("×"),
-                    ),
+                    .child(title_label)
+                    .when(!is_pinned, |el| {
+                        el.child(
+                            div()
+                                .id(("tab-close", tab.id))
+                                .px(px(2.0))
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .hover(move |s| s.text_color(theme.danger))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(idx, cx);
+                                }))
+                                .child("×"),
+                        )
+                    }),
             );
         }
 
@@ -3119,6 +4375,14 @@ impl Render for DbxWorkspace {
                     _ => false,
                 });
 
+        let active_is_prod = self.active_connection().is_some_and(|c| c.is_production);
+        let active_is_ro = self.active_connection().is_some_and(|c| c.read_only);
+        let active_unlock_rem = self
+            .active_connection_id
+            .as_deref()
+            .and_then(|id| self.is_connection_unlocked(id));
+        let has_open_tx = self.manual_tx_session_id.is_some();
+
         let editor_toolbar = h_flex()
             .h(px(34.0))
             .w_full()
@@ -3133,23 +4397,37 @@ impl Render for DbxWorkspace {
                     .h(px(24.0))
                     .px(px(9.0))
                     .gap(px(5.0))
-                    .rounded(px(5.0))
-                    .bg(theme.accent)
+                    .rounded(theme.r_sm())
+                    .bg(if active_is_prod {
+                        theme.danger
+                    } else {
+                        theme.accent
+                    })
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(0xffffff))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(theme.accent_hover))
+                    .hover(move |s| {
+                        s.bg(if active_is_prod {
+                            theme.danger
+                        } else {
+                            theme.accent_hover
+                        })
+                    })
                     .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.run_active_query(true, cx);
+                        this.run_active_query(true, false, cx);
                     }))
                     .child(icon(DbxIcon::Play, 10.0, rgb(0xffffff)))
-                    .child("Run (⌘↵)"),
+                    .child(if active_is_prod {
+                        "Run PROD (⌘↵)"
+                    } else {
+                        "Run (⌘↵)"
+                    }),
             )
             .child(
-                toolbar_button("btn-run-all", "Run All", &theme).on_click(cx.listener(
+                toolbar_button("btn-run-all", "Run All (⌥X)", &theme).on_click(cx.listener(
                     |this, _ev, _window, cx| {
-                        this.run_active_query(false, cx);
+                        this.run_active_query(false, false, cx);
                     },
                 )),
             )
@@ -3159,7 +4437,7 @@ impl Render for DbxWorkspace {
                     .px(px(7.0))
                     .py(px(3.0))
                     .gap(px(4.0))
-                    .rounded(px(5.0))
+                    .rounded(theme.r_sm())
                     .text_xs()
                     .text_color(theme.text_primary)
                     .cursor_pointer()
@@ -3181,11 +4459,44 @@ impl Render for DbxWorkspace {
             })
             .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
             .child(
+                toolbar_button(
+                    "btn-tx-mode",
+                    if self.manual_tx_mode { "Tx:M" } else { "Tx:A" },
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_manual_tx(cx))),
+            )
+            .when(self.manual_tx_mode, |el| {
+                el.child(
+                    toolbar_button("btn-tx-commit", "Commit", &theme).on_click(cx.listener(
+                        |this, _, _, cx| this.commit_manual_tx(cx),
+                    )),
+                )
+                .child(
+                    danger_button("btn-tx-rollback", "Rollback", &theme).on_click(cx.listener(
+                        |this, _, _, cx| this.rollback_manual_tx(cx),
+                    )),
+                )
+                .when(has_open_tx, |d| d.child(badge("TX OPEN", &theme)))
+            })
+            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
+            .child(
                 toolbar_button("btn-format-sql", "Format", &theme).on_click(cx.listener(
                     |this, _ev, _window, cx| {
                         if let Some(tab) = this.tabs.get(this.active_tab_index) {
                             if let TabContent::Sql { editor, .. } = &tab.content {
                                 editor.update(cx, |ed, cx| ed.format_current_sql(cx));
+                            }
+                        }
+                    },
+                )),
+            )
+            .child(
+                toolbar_button("btn-compress-sql", "Compress", &theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(tab) = this.tabs.get(this.active_tab_index) {
+                            if let TabContent::Sql { editor, .. } = &tab.content {
+                                editor.update(cx, |ed, cx| ed.compress_current_sql(cx));
                             }
                         }
                     },
@@ -3210,6 +4521,10 @@ impl Render for DbxWorkspace {
                 )),
             )
             .child(div().flex_1())
+            .when(active_is_prod, |el| el.child(prod_badge(&theme)))
+            .when(active_is_ro, |el| {
+                el.child(readonly_badge(active_unlock_rem, &theme))
+            })
             .when(active_sql_is_risky, |el| {
                 el.child(
                     div()
@@ -3489,6 +4804,9 @@ impl Render for DbxWorkspace {
                 }
                 TabContent::Redis { view } => view.clone().into_any_element(),
                 TabContent::Mongo { view } => view.clone().into_any_element(),
+                TabContent::Elasticsearch { view } => view.clone().into_any_element(),
+                TabContent::Mq { view } => view.clone().into_any_element(),
+                TabContent::ObjectBrowser { view, .. } => view.clone().into_any_element(),
                 TabContent::Transfer { view } => view.clone().into_any_element(),
                 TabContent::Diff { view, .. } => view.clone().into_any_element(),
                 TabContent::Diagram { view } => view.clone().into_any_element(),
@@ -3650,7 +4968,218 @@ impl Render for DbxWorkspace {
                     )
             });
 
-        // Bottom-center dark Toast notification (exact Video 1 `Group deleted` toast!)
+        // Safety Confirm / Read-Only Temporary Unlock Modal
+        let safety_overlay = self.safety_modal.clone().map(|modal| {
+            let is_ro = modal.is_readonly_unlock;
+            div()
+                .id("safety-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.modal_backdrop())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.safety_modal = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("safety-modal-card")
+                        .w(px(480.0))
+                        .p(px(18.0))
+                        .gap(px(12.0))
+                        .rounded(theme.r_lg())
+                        .bg(theme.bg_popover)
+                        .border_1()
+                        .border_color(if is_ro { theme.warning } else { theme.danger })
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(if is_ro { theme.warning } else { theme.danger })
+                                .child(modal.title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .child(modal.message),
+                        )
+                        .child(
+                            div()
+                                .max_h(px(120.0))
+                                .p(px(8.0))
+                                .rounded(theme.r_sm())
+                                .bg(theme.bg_editor)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .overflow_hidden()
+                                .child(modal.sql_preview),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    toolbar_button("safety-cancel", "Cancel", &theme).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.safety_modal = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .when(is_ro, |row| {
+                                    row.child(
+                                        toolbar_button("safety-unlock-1m", "Unlock 1 min", &theme)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.execute_pending_safety_action(Some(60), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        primary_button("safety-unlock-5m", "Unlock 5 min", &theme)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.execute_pending_safety_action(Some(300), cx);
+                                            })),
+                                    )
+                                })
+                                .when(!is_ro, |row| {
+                                    row.child(
+                                        danger_button("safety-confirm-exec", "Confirm & Execute", &theme)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.execute_pending_safety_action(None, cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+        });
+
+        // SQL Parameter Input Modal (:param / ${param})
+        let param_overlay = self.param_modal.as_ref().map(|pm| {
+            let mut fields_col = v_flex().gap(px(8.0));
+            for (name, input) in &pm.fields {
+                fields_col = fields_col.child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .font_family("Menlo")
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(format!(":{name}")),
+                        )
+                        .child(div().flex_1().child(input.clone())),
+                );
+            }
+            div()
+                .id("param-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.modal_backdrop())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.param_modal = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("param-modal-card")
+                        .w(px(440.0))
+                        .p(px(18.0))
+                        .gap(px(12.0))
+                        .rounded(theme.r_lg())
+                        .bg(theme.bg_popover)
+                        .border_1()
+                        .border_color(theme.border_focus)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.text_primary)
+                                .child("SQL Parameters"),
+                        )
+                        .child(fields_col)
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    toolbar_button("param-cancel", "Cancel", &theme).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.param_modal = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    primary_button("param-run", "Run Query", &theme).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(pm) = this.param_modal.take() {
+                                                let mut vals = HashMap::new();
+                                                for (k, inp) in &pm.fields {
+                                                    vals.insert(
+                                                        k.clone(),
+                                                        inp.read(cx).value().to_string(),
+                                                    );
+                                                }
+                                                let final_sql =
+                                                    substitute_sql_parameters(&pm.raw_sql, &vals);
+                                                this.execute_sql_with_guards(
+                                                    final_sql,
+                                                    pm.new_result_tab,
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+        });
+
+        // Floating Right-Click Context Menu
+        let entity_for_ctx = cx.entity().clone();
+        let entity_for_close = cx.entity().clone();
+        let context_menu_overlay = self.context_menu.as_ref().map(|(menu, _)| {
+            render_context_menu(
+                menu,
+                1280.0,
+                800.0,
+                &theme,
+                move |action_id, _, cx| {
+                    entity_for_ctx.update(cx, |ws, cx| {
+                        ws.handle_context_menu_action(action_id, cx);
+                    });
+                },
+                move |_, cx| {
+                    entity_for_close.update(cx, |ws, cx| {
+                        ws.context_menu = None;
+                        cx.notify();
+                    });
+                },
+            )
+        });
+
+        // Bottom-center dark Toast notification
         let toast_overlay = self.toast_message.clone().map(|msg| {
             div()
                 .absolute()
@@ -3672,6 +5201,35 @@ impl Render for DbxWorkspace {
                 )
         });
 
+        // Subtle Bottom Status Bar
+        let status_bar = h_flex()
+            .h(px(22.0))
+            .w_full()
+            .px(px(10.0))
+            .gap(px(10.0))
+            .bg(theme.bg_gutter)
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .truncate()
+                    .child(self.status_message.clone()),
+            )
+            .when(self.zen_mode, |el| el.child(badge("ZEN MODE (Esc)", &theme)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{} • {}% • Local-Only",
+                        self.theme_mode.label(),
+                        self.prefs.ui_scale_pct
+                    )),
+            );
+
         v_flex()
             .id("dbx-root-workspace")
             .relative()
@@ -3691,7 +5249,7 @@ impl Render for DbxWorkspace {
             .size_full()
             .bg(theme.bg_gutter)
             .text_color(theme.text_primary)
-            .child(toolbar)
+            .when(!self.zen_mode, |el| el.child(toolbar))
             .child(
                 h_flex()
                     .flex_1()
@@ -3699,17 +5257,21 @@ impl Render for DbxWorkspace {
                     .w_full()
                     .when(floating, |el| el.p(px(6.0)))
                     .items_stretch()
-                    .when(!self.sidebar_collapsed, |el| {
+                    .when(!self.sidebar_collapsed && !self.zen_mode, |el| {
                         el.child(sidebar).child(sidebar_splitter)
                     })
                     .child(center_pane)
-                    .when(self.right_dock_open, |el| {
+                    .when(self.right_dock_open && !self.zen_mode, |el| {
                         el.when(floating, |e| e.child(div().w(px(6.0))))
                             .child(self.right_dock.clone())
                     }),
             )
+            .when(!self.zen_mode, |el| el.child(status_bar))
             .children(more_popover)
             .children(delete_group_modal)
+            .children(safety_overlay)
+            .children(param_overlay)
+            .children(context_menu_overlay)
             .children(toast_overlay)
             .when_some(self.connection_modal.as_ref(), |el, (modal, _)| {
                 el.child(modal.clone())
@@ -3789,6 +5351,7 @@ impl DbxWorkspace {
                 let expanded = self.expanded_tables.contains(&table.name);
                 let toggle_name = table.name.clone();
                 let open_name = table.name.clone();
+                let ctx_tbl_name = table.name.clone();
                 let is_open_tab = !self.show_welcome
                     && self.tabs.get(self.active_tab_index).is_some_and(|t| {
                         matches!(&t.content, TabContent::TableData { table_name, .. } if table_name == &table.name)
@@ -3805,6 +5368,26 @@ impl DbxWorkspace {
                         .cursor_pointer()
                         .when(is_open_tab, |el| el.bg(theme.bg_selected))
                         .hover(move |s| s.bg(theme.bg_hover))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = Some((
+                                    ContextMenuState {
+                                        position: ev.position,
+                                        items: vec![
+                                            ContextMenuItem::action("tbl-data", "Open Table Data"),
+                                            ContextMenuItem::action("tbl-struct", "Design Table Structure"),
+                                            ContextMenuItem::Separator,
+                                            ContextMenuItem::action("tbl-truncate", "Truncate Table...").destructive(),
+                                            ContextMenuItem::action("tbl-drop", "Drop Table...").destructive(),
+                                        ],
+                                    },
+                                    ContextMenuTarget::Table(ctx_tbl_name.clone()),
+                                ));
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.open_table_data_tab(open_name.clone(), cx);
                         }))

@@ -2,32 +2,40 @@ use std::collections::HashSet;
 
 use dbx_core::models::connection::{ConnectionConfig, DatabaseType};
 use dbx_core::persistence::history::HistoryEntry;
+use dbx_core::persistence::saved_sql::SavedSqlFile;
 use dbx_gpui_ui::{
-    DbxIcon, DbxTheme, badge, db_logo, h_flex, icon, primary_button, toolbar_button, v_flex,
+    DbxIcon, DbxTheme, badge, db_logo, h_flex, icon, kbd_chip, primary_button, prod_badge,
+    readonly_badge, toolbar_button, v_flex,
 };
-use crate::core_bridge::db_logo_key_for_config;
-use gpui::{Context, EventEmitter, Rgba, Window, div, prelude::*, px, rgb};
+use gpui::{Context, EventEmitter, Rgba, SharedString, Window, div, prelude::*, px, rgb};
+
+use crate::core_bridge::{V1_ENGINES, db_logo_key_for_config, v1_engine_for_config};
 
 #[derive(Clone, Debug)]
 pub enum WelcomeEvent {
     NewConnection,
+    NewConnectionForEngine(&'static str),
     NewQuery,
     OpenDemoSqlite,
     SelectConnection(ConnectionConfig),
     LoadHistorySql { title: String, sql: String },
     OpenQuickOpen,
     OpenSettings,
+    OpenTransfer,
+    OpenSchemaDiff,
+    OpenDataCompare,
 }
 
-/// Native GPUI 1:1 port of `apps/desktop/src/components/layout/WelcomeScreen.vue`.
-/// Supports both:
-/// - Intro Hero mode (when 0 connections are configured)
-/// - Workspace Dashboard mode (3 stats cards, Quick Connections with colored bars, Shortcuts, Recent SQL History)
+/// Native GPUI 1:1 port of `WelcomeScreen.vue` (v1 local-only scope).
+/// Supports Intro mode (0 connections or `welcome_page_mode == "intro"`) and Workspace Dashboard mode.
 pub struct WelcomeView {
     theme: DbxTheme,
     connections: Vec<ConnectionConfig>,
+    connected_ids: HashSet<String>,
     active_connection_id: Option<String>,
     history: Vec<HistoryEntry>,
+    saved_sql: Vec<SavedSqlFile>,
+    welcome_page_mode: String,
 }
 
 impl EventEmitter<WelcomeEvent> for WelcomeView {}
@@ -39,11 +47,18 @@ impl WelcomeView {
         active_connection_id: Option<String>,
         history: Vec<HistoryEntry>,
     ) -> Self {
+        let mut connected_ids = HashSet::new();
+        if let Some(id) = &active_connection_id {
+            connected_ids.insert(id.clone());
+        }
         Self {
             theme,
             connections,
+            connected_ids,
             active_connection_id,
             history,
+            saved_sql: Vec::new(),
+            welcome_page_mode: "workspace".to_string(),
         }
     }
 
@@ -60,8 +75,24 @@ impl WelcomeView {
         cx: &mut Context<Self>,
     ) {
         self.connections = connections;
-        self.active_connection_id = active_connection_id;
+        self.active_connection_id = active_connection_id.clone();
+        if let Some(id) = active_connection_id {
+            self.connected_ids.insert(id);
+        }
         self.history = history;
+        cx.notify();
+    }
+
+    pub fn sync_extended_state(
+        &mut self,
+        connected_ids: HashSet<String>,
+        saved_sql: Vec<SavedSqlFile>,
+        welcome_page_mode: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.connected_ids = connected_ids;
+        self.saved_sql = saved_sql;
+        self.welcome_page_mode = welcome_page_mode;
         cx.notify();
     }
 
@@ -81,23 +112,10 @@ impl WelcomeView {
             DatabaseType::Redis => rgb(0xef4444),
             DatabaseType::MongoDb => rgb(0x22c55e),
             DatabaseType::SqlServer => rgb(0x8b5cf6),
-            DatabaseType::DuckDb => rgb(0xeab308),
+            DatabaseType::ClickHouse => rgb(0xeab308),
+            DatabaseType::Elasticsearch => rgb(0x06b6d4),
+            DatabaseType::MessageQueue => rgb(0xec4899),
             _ => fallback,
-        }
-    }
-
-    fn engine_label(db_type: DatabaseType) -> &'static str {
-        match db_type {
-            DatabaseType::Postgres => "PostgreSQL",
-            DatabaseType::Mysql => "MySQL",
-            DatabaseType::Sqlite => "SQLite",
-            DatabaseType::SqlServer => "SQL Server",
-            DatabaseType::MongoDb => "MongoDB",
-            DatabaseType::Redis => "Redis",
-            DatabaseType::DuckDb => "DuckDB",
-            DatabaseType::Oracle => "Oracle",
-            DatabaseType::ClickHouse => "ClickHouse",
-            _ => "Database",
         }
     }
 
@@ -111,13 +129,13 @@ impl WelcomeView {
             .bg(theme.bg_app)
             .child(
                 v_flex()
-                    .w(px(560.0))
+                    .w(px(640.0))
                     .items_center()
                     .gap(px(16.0))
                     .child(
                         div()
                             .size(px(56.0))
-                            .rounded(px(14.0))
+                            .rounded(theme.r_lg())
                             .bg(theme.bg_elevated)
                             .border_1()
                             .border_color(theme.border)
@@ -137,7 +155,7 @@ impl WelcomeView {
                         div()
                             .text_sm()
                             .text_color(theme.text_secondary)
-                            .child("Modern native macOS database studio for SQL, Redis, and MongoDB."),
+                            .child("Local-first native database studio for SQL, NoSQL, Search, and Message Queues."),
                     )
                     .child(
                         h_flex()
@@ -154,6 +172,12 @@ impl WelcomeView {
                                     .on_click(cx.listener(|_this, _ev, _window, cx| {
                                         cx.emit(WelcomeEvent::OpenDemoSqlite);
                                     })),
+                            )
+                            .child(
+                                toolbar_button("welcome-hero-quick-open", "Quick Open (⌘P)", &theme)
+                                    .on_click(cx.listener(|_this, _ev, _window, cx| {
+                                        cx.emit(WelcomeEvent::OpenQuickOpen);
+                                    })),
                             ),
                     )
                     .child(
@@ -162,13 +186,37 @@ impl WelcomeView {
                             .pt(px(12.0))
                             .flex_wrap()
                             .justify_center()
-                            .child(badge("PostgreSQL", &theme))
-                            .child(badge("MySQL", &theme))
-                            .child(badge("SQLite", &theme))
-                            .child(badge("SQL Server", &theme))
-                            .child(badge("DuckDB", &theme))
-                            .child(badge("Redis", &theme))
-                            .child(badge("MongoDB", &theme)),
+                            .children(V1_ENGINES.iter().map(|spec| {
+                                let key = spec.key;
+                                h_flex()
+                                    .id(SharedString::from(format!("hero-eng-{key}")))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .gap(px(5.0))
+                                    .rounded(theme.r_sm())
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.border_color(theme.accent).bg(theme.bg_hover))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::NewConnectionForEngine(key));
+                                    }))
+                                    .child(db_logo(key, 14.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .child(spec.label),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pt(px(14.0))
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(format!("DBX v{} (Local-Only)", env!("CARGO_PKG_VERSION"))),
                     ),
             )
     }
@@ -176,11 +224,11 @@ impl WelcomeView {
     fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let total_conns = self.connections.len();
-        let connected_count = usize::from(self.active_connection_id.is_some());
+        let connected_count = self.connected_ids.len();
         let db_types_count = self
             .connections
             .iter()
-            .map(|c| format!("{:?}", c.db_type))
+            .map(|c| v1_engine_for_config(c).key)
             .collect::<HashSet<_>>()
             .len();
 
@@ -189,14 +237,14 @@ impl WelcomeView {
                 .flex_1()
                 .p(px(14.0))
                 .gap(px(12.0))
-                .rounded(px(8.0))
+                .rounded(theme.r_md())
                 .bg(theme.bg_surface)
                 .border_1()
                 .border_color(theme.border)
                 .child(
                     div()
                         .size(px(36.0))
-                        .rounded(px(8.0))
+                        .rounded(theme.r_md())
                         .bg(theme.bg_elevated)
                         .flex()
                         .items_center()
@@ -222,9 +270,9 @@ impl WelcomeView {
                 )
         };
 
-        // Quick Connections card
         let mut quick_conn_rows = v_flex().gap(px(4.0));
-        for (idx, conn) in self.connections.iter().take(8).enumerate() {
+        for (idx, conn) in self.connections.iter().take(10).enumerate() {
+            let is_connected = self.connected_ids.contains(&conn.id);
             let is_active = self.active_connection_id.as_deref() == Some(conn.id.as_str());
             let bar_color = Self::connection_color(conn, theme.accent);
             let conn_clone = conn.clone();
@@ -233,6 +281,7 @@ impl WelcomeView {
             } else {
                 conn.host.clone()
             };
+            let engine_label = v1_engine_for_config(conn).label;
 
             quick_conn_rows = quick_conn_rows.child(
                 h_flex()
@@ -240,7 +289,7 @@ impl WelcomeView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .gap(px(10.0))
-                    .rounded(px(6.0))
+                    .rounded(theme.r_sm())
                     .cursor_pointer()
                     .bg(if is_active {
                         theme.bg_selected
@@ -273,7 +322,19 @@ impl WelcomeView {
                                             .text_color(theme.text_primary)
                                             .child(conn.name.clone()),
                                     )
-                                    .when(conn.read_only, |el| el.child(badge("RO", &theme)))
+                                    .when(is_connected, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(3.0))
+                                                .bg(theme.success),
+                                        )
+                                    })
+                                    .when(conn.is_production, |el| el.child(prod_badge(&theme)))
+                                    .when(conn.read_only, |el| {
+                                        el.child(readonly_badge(None, &theme))
+                                    })
                                     .when(!conn.transport_layers.is_empty(), |el| {
                                         el.child(badge("SSH", &theme))
                                     }),
@@ -282,100 +343,73 @@ impl WelcomeView {
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(subtitle),
                             ),
                     )
-                    .child(badge(Self::engine_label(conn.db_type), &theme)),
+                    .child(badge(engine_label, &theme)),
             );
         }
 
-        // Keyboard shortcuts card (matching WelcomeScreen.vue)
         let shortcuts = [
-            ("Quick Open", "⌘K"),
+            ("Quick Open Objects", "⌘P"),
+            ("Command Palette", "⌘K"),
             ("New Connection", "⌘N"),
             ("New Query Tab", "⌘T"),
-            ("Run Statement at Cursor", "⌘↵"),
-            ("Run Full Script", "⇧⌘↵"),
+            ("Run Statement", "⌘↵"),
+            ("Run Full Script", "⌥X"),
+            ("Explain Plan", "⌘E"),
             ("Format SQL", "⇧⌘F"),
-            ("Toggle History & SQL", "⇧⌘H"),
-            ("Toggle Theme", "⇧⌘L"),
+            ("Zen Mode", "⇧⌘F12"),
+            ("Settings", "⌘,"),
         ];
-        let mut shortcut_rows = v_flex().gap(px(6.0));
+
+        let mut shortcut_rows = v_flex().gap(px(5.0));
         for (label, keys) in shortcuts {
             shortcut_rows = shortcut_rows.child(
                 h_flex()
                     .justify_between()
-                    .py(px(3.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(theme.bg_elevated)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(theme.text_primary)
-                            .child(keys),
-                    ),
+                    .child(div().text_xs().text_color(theme.text_secondary).child(label))
+                    .child(kbd_chip(keys, &theme)),
             );
         }
 
-        // Recent SQL history card
-        let mut recent_rows = v_flex().gap(px(4.0));
+        let mut recent_rows = v_flex().gap(px(5.0));
         if self.history.is_empty() {
             recent_rows = recent_rows.child(
                 div()
-                    .py(px(12.0))
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child("No recent queries yet. Select a connection and run SQL to populate history."),
+                    .child("Run a SQL query to populate recent history."),
             );
         } else {
             for (idx, entry) in self.history.iter().take(6).enumerate() {
-                let sql_preview: String = entry
-                    .sql
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(110)
-                    .collect();
-                let sql_full = entry.sql.clone();
-                let db_name = entry.database.clone();
-                let status_ok = entry.error.is_none();
-
+                let sql_clone = entry.sql.clone();
+                let preview: String = entry.sql.replace('\n', " ").chars().take(72).collect();
                 recent_rows = recent_rows.child(
                     h_flex()
                         .id(("welcome-hist-row", idx))
-                        .px(px(10.0))
-                        .py(px(7.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
                         .gap(px(8.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
+                        .rounded(theme.r_sm())
                         .bg(theme.bg_app)
                         .border_1()
                         .border_color(theme.border_subtle)
+                        .cursor_pointer()
                         .hover(move |s| s.bg(theme.bg_hover))
-                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(WelcomeEvent::LoadHistorySql {
-                                title: format!("History ({db_name})"),
-                                sql: sql_full.clone(),
+                                title: "History Query".to_string(),
+                                sql: sql_clone.clone(),
                             });
                         }))
                         .child(
                             div()
-                                .size(px(7.0))
-                                .rounded(px(4.0))
-                                .bg(if status_ok {
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(if entry.success {
                                     theme.success
                                 } else {
                                     theme.danger
@@ -384,123 +418,170 @@ impl WelcomeView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(0.0))
                                 .text_xs()
                                 .font_family("Menlo")
                                 .text_color(theme.text_primary)
-                                .overflow_hidden()
-                                .child(sql_preview),
+                                .truncate()
+                                .child(preview),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(format!("{} ms", entry.execution_time_ms)),
-                        ),
+                        .child(badge(format!("{}ms", entry.execution_time_ms), &theme)),
                 );
             }
         }
 
-        div()
+        let mut saved_rows = v_flex().gap(px(5.0));
+        if self.saved_sql.is_empty() {
+            saved_rows = saved_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("Press ⌘S in any SQL editor to save reusable queries."),
+            );
+        } else {
+            for (idx, file) in self.saved_sql.iter().take(5).enumerate() {
+                let title = file.name.clone();
+                let sql = file.sql.clone();
+                saved_rows = saved_rows.child(
+                    h_flex()
+                        .id(("welcome-saved-row", idx))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .gap(px(8.0))
+                        .rounded(theme.r_sm())
+                        .bg(theme.bg_app)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(WelcomeEvent::LoadHistorySql {
+                                title: title.clone(),
+                                sql: sql.clone(),
+                            });
+                        }))
+                        .child(icon(DbxIcon::Code, 13.0, theme.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .truncate()
+                                .child(file.name.clone()),
+                        )
+                        .child(badge(file.database.clone(), &theme)),
+                );
+            }
+        }
+
+        v_flex()
             .id("welcome-dashboard-scroll")
             .size_full()
             .overflow_y_scroll()
             .bg(theme.bg_app)
-            .p(px(28.0))
+            .p(px(24.0))
+            .gap(px(18.0))
+            // Header + Primary actions
             .child(
-                v_flex()
-                    .max_w(px(980.0))
-                    .mx_auto()
-                    .gap(px(18.0))
-                    // Header row
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.0))
                     .child(
-                        h_flex()
-                            .justify_between()
+                        v_flex()
+                            .gap(px(2.0))
                             .child(
-                                v_flex()
-                                    .gap(px(3.0))
-                                    .child(
-                                        h_flex()
-                                            .gap(px(8.0))
-                                            .child(icon(DbxIcon::Database, 20.0, theme.accent))
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(theme.text_primary)
-                                                    .child("DBX Workspace"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .child("Select a saved connection, open a new SQL tab, or jump into a recent query."),
-                                    ),
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("DBX Workspace"),
                             )
                             .child(
-                                h_flex()
-                                    .gap(px(8.0))
-                                    .child(
-                                        primary_button("welcome-new-conn", "+ New Connection", &theme)
-                                            .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                                cx.emit(WelcomeEvent::NewConnection);
-                                            })),
-                                    )
-                                    .child(
-                                        toolbar_button("welcome-new-query", "New Query", &theme)
-                                            .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                                cx.emit(WelcomeEvent::NewQuery);
-                                            })),
-                                    )
-                                    .child(
-                                        toolbar_button("welcome-quick-open", "Quick Open (⌘K)", &theme)
-                                            .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                                cx.emit(WelcomeEvent::OpenQuickOpen);
-                                            })),
-                                    )
-                                    .child(
-                                        toolbar_button("welcome-settings", "Settings", &theme)
-                                            .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                                cx.emit(WelcomeEvent::OpenSettings);
-                                            })),
-                                    ),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("11 local engines • Zero cloud sync • Direct native Rust drivers"),
                             ),
                     )
-                    // 3 Stats cards (exact WelcomeScreen.vue pattern)
                     .child(
                         h_flex()
-                            .gap(px(12.0))
-                            .child(stat_card(
-                                "Connections",
-                                total_conns.to_string(),
-                                DbxIcon::Database,
-                                theme.accent,
-                            ))
-                            .child(stat_card(
-                                "Connected",
-                                connected_count.to_string(),
-                                DbxIcon::Activity,
-                                theme.success,
-                            ))
-                            .child(stat_card(
-                                "Database Types",
-                                db_types_count.to_string(),
-                                DbxIcon::Layers,
-                                theme.warning,
-                            )),
-                    )
-                    // 2-column main content: Quick Connections (left) + Shortcuts (right)
+                            .gap(px(8.0))
+                            .child(
+                                primary_button("welcome-new-conn", "+ New Connection", &theme)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::NewConnection);
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("welcome-new-query", "New Query", &theme)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::NewQuery);
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("welcome-quick-open", "Quick Open (⌘P)", &theme)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::OpenQuickOpen);
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("welcome-transfer", "Transfer / Import", &theme)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::OpenTransfer);
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("welcome-diff", "Schema Diff", &theme)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::OpenSchemaDiff);
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("welcome-settings", "Settings", &theme)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WelcomeEvent::OpenSettings);
+                                    })),
+                            ),
+                    ),
+            )
+            // 3 Stats cards
+            .child(
+                h_flex()
+                    .gap(px(12.0))
+                    .child(stat_card(
+                        "Saved Connections",
+                        total_conns.to_string(),
+                        DbxIcon::Database,
+                        theme.accent,
+                    ))
+                    .child(stat_card(
+                        "Connected Now",
+                        connected_count.to_string(),
+                        DbxIcon::Activity,
+                        theme.success,
+                    ))
+                    .child(stat_card(
+                        "Database Engines Used",
+                        format!("{db_types_count} / 11"),
+                        DbxIcon::Layers,
+                        theme.warning,
+                    )),
+            )
+            // 2-column content grid
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap(px(14.0))
                     .child(
-                        h_flex()
+                        v_flex()
+                            .flex_1()
                             .gap(px(14.0))
-                            .items_start()
                             .child(
                                 v_flex()
-                                    .flex_1()
                                     .p(px(14.0))
                                     .gap(px(10.0))
-                                    .rounded(px(8.0))
+                                    .rounded(theme.r_md())
                                     .bg(theme.bg_surface)
                                     .border_1()
                                     .border_color(theme.border)
@@ -515,8 +596,8 @@ impl WelcomeView {
                                                     .child("Quick Connections"),
                                             )
                                             .child(
-                                                toolbar_button("welcome-demo-sqlite", "+ Demo SQLite", &theme)
-                                                    .on_click(cx.listener(|_this, _ev, _window, cx| {
+                                                toolbar_button("welcome-demo-btn", "Demo SQLite", &theme)
+                                                    .on_click(cx.listener(|_, _, _, cx| {
                                                         cx.emit(WelcomeEvent::OpenDemoSqlite);
                                                     })),
                                             ),
@@ -525,10 +606,48 @@ impl WelcomeView {
                             )
                             .child(
                                 v_flex()
-                                    .w(px(290.0))
                                     .p(px(14.0))
                                     .gap(px(10.0))
-                                    .rounded(px(8.0))
+                                    .rounded(theme.r_md())
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("Recent Queries"),
+                                    )
+                                    .child(recent_rows),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(300.0))
+                            .gap(px(14.0))
+                            .child(
+                                v_flex()
+                                    .p(px(14.0))
+                                    .gap(px(10.0))
+                                    .rounded(theme.r_md())
+                                    .bg(theme.bg_surface)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("Saved SQL Library"),
+                                    )
+                                    .child(saved_rows),
+                            )
+                            .child(
+                                v_flex()
+                                    .p(px(14.0))
+                                    .gap(px(10.0))
+                                    .rounded(theme.r_md())
                                     .bg(theme.bg_surface)
                                     .border_1()
                                     .border_color(theme.border)
@@ -541,29 +660,26 @@ impl WelcomeView {
                                     )
                                     .child(shortcut_rows),
                             ),
-                    )
-                    // Recent SQL History card
+                    ),
+            )
+            // Footer
+            .child(
+                h_flex()
+                    .justify_between()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
                     .child(
-                        v_flex()
-                            .p(px(14.0))
-                            .gap(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(theme.bg_surface)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                h_flex()
-                                    .gap(px(6.0))
-                                    .child(icon(DbxIcon::History, 14.0, theme.text_secondary))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child("Recent Query History"),
-                                    ),
-                            )
-                            .child(recent_rows),
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(format!("DBX v{} (Local-Only)", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child("Supported: PostgreSQL • MySQL • MariaDB • SQLite • SQL Server • ClickHouse • Redis • MongoDB • Elasticsearch • Kafka • RabbitMQ"),
                     ),
             )
     }
@@ -571,7 +687,7 @@ impl WelcomeView {
 
 impl Render for WelcomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.connections.is_empty() {
+        if self.connections.is_empty() || self.welcome_page_mode.eq_ignore_ascii_case("intro") {
             self.render_intro_hero(cx).into_any_element()
         } else {
             self.render_dashboard(cx).into_any_element()

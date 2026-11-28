@@ -4,8 +4,11 @@ mod connection_modal;
 mod core_bridge;
 mod diagram_view;
 mod diff_view;
+mod elasticsearch_view;
 mod explain_view;
 mod mongo_view;
+mod mq_view;
+mod object_browser;
 mod quick_open;
 mod redis_view;
 mod right_dock;
@@ -70,13 +73,14 @@ fn main() {
 
             install_macos_menus(cx);
 
-            let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.0), px(600.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("DBX".into()),
+                    title: None,
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(13.0))),
+                    traffic_light_position: Some(point(px(16.0), px(18.0))),
                 }),
                 ..Default::default()
             };

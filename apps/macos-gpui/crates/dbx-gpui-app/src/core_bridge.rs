@@ -1,12 +1,13 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dbx_core::connection::AppState;
-use dbx_core::db::mongo_driver::MongoDocumentResult;
+use dbx_core::db::mongo_driver::{MongoDocumentResult, MongoIndexSpec};
 use dbx_core::db::redis_driver::{
     RedisCommandResult, RedisDatabaseInfo, RedisScanResult, RedisValue,
 };
-use dbx_core::document_ops::CollectionInfo;
+use dbx_core::document_ops::{CollectionInfo, ElasticsearchIndexMetadataKind};
 use dbx_core::models::connection::{
     ConnectionConfig, DatabaseType, SshTunnelConfig, TransportLayerConfig,
 };
@@ -20,7 +21,11 @@ use dbx_core::sql_dialect::dialect_loader::register_core_dialects;
 use dbx_core::storage::{
     AppAppearanceSettings, AppAppearanceSettingsPatch, DesktopSettings, Storage,
 };
-use dbx_types::types::{ColumnInfo, DatabaseInfo, ForeignKeyInfo, IndexInfo, QueryResult, TableInfo};
+use dbx_gpui_ui::SqlDialect;
+use dbx_types::types::{
+    ColumnInfo, ConstraintInfo, DatabaseInfo, ExtensionInfo, ForeignKeyInfo, FunctionInfo,
+    IndexInfo, ObjectSourceKind, QueryResult, SequenceInfo, TableInfo, TriggerInfo,
+};
 use gpui::Global;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +40,17 @@ pub struct DbxCoreGlobal {
 
 impl Global for DbxCoreGlobal {}
 
+/// User-defined or customizable SQL snippet entry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SqlSnippet {
+    pub id: String,
+    pub label: String,
+    pub trigger: String,
+    pub body: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// GPUI-specific workspace preferences persisted alongside `dbx.db` in `data_dir/gpui_prefs.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,19 +58,32 @@ pub struct GpuiWorkspacePrefs {
     pub floating_panels: bool,
     pub default_max_rows: usize,
     pub show_welcome_on_start: bool,
+    pub welcome_page_mode: String, // "workspace" | "intro"
     pub accent_palette: String,
-    pub corner_style: String,
+    pub ui_palette: String,        // one of 14 v1 palettes ("cobalt", "pearl", "vscode", ...)
+    pub editor_theme: String,      // one of 20 v1 editor themes ("auto", "github-light", ...)
+    pub layout_mode: String,       // "classic" | "separated"
+    pub corner_style: String,      // "none" | "small" | "large"
     pub language: String,
     pub ui_scale_pct: u16,
     pub editor_font_family: String,
     pub editor_font_size: u16,
+    pub editor_tab_size: u8,
     pub show_line_numbers: bool,
+    pub word_wrap: bool,
+    pub autocomplete_enabled: bool,
     pub execute_at_cursor_default: bool,
     pub auto_commit: bool,
     pub sql_uppercase_keywords: bool,
     pub sql_indent_spaces: u8,
     pub double_click_opens_table: bool,
+    pub sidebar_hover_reveal: bool,
     pub cell_color_coding: bool,
+    pub block_dangerous_redis_commands: bool,
+    pub null_display_text: String,
+    pub mounted_sql_dir: Option<String>,
+    pub shortcut_overrides: HashMap<String, String>,
+    pub custom_snippets: Vec<SqlSnippet>,
 }
 
 impl Default for GpuiWorkspacePrefs {
@@ -62,20 +91,33 @@ impl Default for GpuiWorkspacePrefs {
         Self {
             floating_panels: false,
             default_max_rows: 1000,
-            show_welcome_on_start: false,
+            show_welcome_on_start: true,
+            welcome_page_mode: "workspace".to_string(),
             accent_palette: "blue".to_string(),
+            ui_palette: "cobalt".to_string(),
+            editor_theme: "auto".to_string(),
+            layout_mode: "classic".to_string(),
             corner_style: "small".to_string(),
             language: "English".to_string(),
             ui_scale_pct: 100,
             editor_font_family: "Menlo".to_string(),
             editor_font_size: 13,
+            editor_tab_size: 2,
             show_line_numbers: true,
+            word_wrap: false,
+            autocomplete_enabled: true,
             execute_at_cursor_default: true,
             auto_commit: true,
             sql_uppercase_keywords: true,
             sql_indent_spaces: 2,
             double_click_opens_table: true,
+            sidebar_hover_reveal: true,
             cell_color_coding: true,
+            block_dangerous_redis_commands: true,
+            null_display_text: "NULL".to_string(),
+            mounted_sql_dir: None,
+            shortcut_overrides: HashMap::new(),
+            custom_snippets: Vec::new(),
         }
     }
 }
@@ -85,6 +127,8 @@ impl Default for GpuiWorkspacePrefs {
 pub struct ConnectionGroup {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
     #[serde(default)]
     pub connection_ids: Vec<String>,
     #[serde(default)]
@@ -108,8 +152,414 @@ pub fn save_connection_groups(
     std::fs::write(&path, raw).map_err(|e| e.to_string())
 }
 
-/// Resolve the exact brand logo key (`postgres`, `kafka`, `rabbitmq`, `mongodb`, `redis`, `clickhouse`, ...)
-/// for any DBX `ConnectionConfig` (including MQ subtypes & driver profiles).
+// ───────────────────── Exact 11-Engine v1 Catalog ─────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V1EngineCategory {
+    All,
+    Relational,
+    Analytics,
+    KeyValue,
+    DocumentSearch,
+    MessageQueue,
+}
+
+impl V1EngineCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Relational => "Relational",
+            Self::Analytics => "Analytics",
+            Self::KeyValue => "Key-Value",
+            Self::DocumentSearch => "Document & Search",
+            Self::MessageQueue => "Message Queue",
+        }
+    }
+
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Relational,
+        Self::Analytics,
+        Self::KeyValue,
+        Self::DocumentSearch,
+        Self::MessageQueue,
+    ];
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct V1EngineSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub short_desc: &'static str,
+    pub db_type: DatabaseType,
+    pub driver_profile: Option<&'static str>,
+    pub mq_system_kind: Option<&'static str>,
+    pub default_port: u16,
+    pub default_user: &'static str,
+    pub default_database: &'static str,
+    pub category: V1EngineCategory,
+}
+
+/// The exact 11 supported engines in DBX v1 local-only desktop scope.
+pub const V1_ENGINES: &[V1EngineSpec] = &[
+    V1EngineSpec {
+        key: "postgres",
+        label: "PostgreSQL",
+        short_desc: "Advanced relational SQL database",
+        db_type: DatabaseType::Postgres,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 5432,
+        default_user: "postgres",
+        default_database: "postgres",
+        category: V1EngineCategory::Relational,
+    },
+    V1EngineSpec {
+        key: "mysql",
+        label: "MySQL",
+        short_desc: "Popular open-source relational database",
+        db_type: DatabaseType::Mysql,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 3306,
+        default_user: "root",
+        default_database: "",
+        category: V1EngineCategory::Relational,
+    },
+    V1EngineSpec {
+        key: "mariadb",
+        label: "MariaDB",
+        short_desc: "Community-developed MySQL fork",
+        db_type: DatabaseType::Mysql,
+        driver_profile: Some("mariadb"),
+        mq_system_kind: None,
+        default_port: 3306,
+        default_user: "root",
+        default_database: "",
+        category: V1EngineCategory::Relational,
+    },
+    V1EngineSpec {
+        key: "sqlite",
+        label: "SQLite",
+        short_desc: "Embedded local file SQL database",
+        db_type: DatabaseType::Sqlite,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 0,
+        default_user: "",
+        default_database: "main",
+        category: V1EngineCategory::Relational,
+    },
+    V1EngineSpec {
+        key: "sqlserver",
+        label: "SQL Server",
+        short_desc: "Microsoft SQL Server (TDS)",
+        db_type: DatabaseType::SqlServer,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 1433,
+        default_user: "sa",
+        default_database: "master",
+        category: V1EngineCategory::Relational,
+    },
+    V1EngineSpec {
+        key: "clickhouse",
+        label: "ClickHouse",
+        short_desc: "Column-oriented OLAP analytics engine",
+        db_type: DatabaseType::ClickHouse,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 8123,
+        default_user: "default",
+        default_database: "default",
+        category: V1EngineCategory::Analytics,
+    },
+    V1EngineSpec {
+        key: "redis",
+        label: "Redis",
+        short_desc: "In-memory key-value & stream store",
+        db_type: DatabaseType::Redis,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 6379,
+        default_user: "",
+        default_database: "0",
+        category: V1EngineCategory::KeyValue,
+    },
+    V1EngineSpec {
+        key: "mongodb",
+        label: "MongoDB",
+        short_desc: "JSON / BSON document database",
+        db_type: DatabaseType::MongoDb,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 27017,
+        default_user: "",
+        default_database: "admin",
+        category: V1EngineCategory::DocumentSearch,
+    },
+    V1EngineSpec {
+        key: "elasticsearch",
+        label: "Elasticsearch",
+        short_desc: "Distributed REST search & analytics",
+        db_type: DatabaseType::Elasticsearch,
+        driver_profile: None,
+        mq_system_kind: None,
+        default_port: 9200,
+        default_user: "elastic",
+        default_database: "",
+        category: V1EngineCategory::DocumentSearch,
+    },
+    V1EngineSpec {
+        key: "kafka",
+        label: "Apache Kafka",
+        short_desc: "Distributed event streaming broker",
+        db_type: DatabaseType::MessageQueue,
+        driver_profile: Some("kafka"),
+        mq_system_kind: Some("kafka"),
+        default_port: 9092,
+        default_user: "",
+        default_database: "",
+        category: V1EngineCategory::MessageQueue,
+    },
+    V1EngineSpec {
+        key: "rabbitmq",
+        label: "RabbitMQ",
+        short_desc: "AMQP message broker & management API",
+        db_type: DatabaseType::MessageQueue,
+        driver_profile: Some("rabbitmq"),
+        mq_system_kind: Some("rabbitmq"),
+        default_port: 15672,
+        default_user: "guest",
+        default_database: "/",
+        category: V1EngineCategory::MessageQueue,
+    },
+];
+
+pub fn v1_engine_by_key(key: &str) -> &'static V1EngineSpec {
+    V1_ENGINES
+        .iter()
+        .find(|e| e.key.eq_ignore_ascii_case(key))
+        .unwrap_or(&V1_ENGINES[0])
+}
+
+pub fn is_mariadb_config(conn: &ConnectionConfig) -> bool {
+    conn.db_type == DatabaseType::Mysql
+        && (conn
+            .driver_profile
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains("maria"))
+            || conn.name.to_ascii_lowercase().contains("maria"))
+}
+
+pub fn is_mq_kafka_config(conn: &ConnectionConfig) -> bool {
+    if conn.db_type != DatabaseType::MessageQueue {
+        return false;
+    }
+    let ext = conn
+        .external_config
+        .as_ref()
+        .and_then(|v| v.get("systemKind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("kafka") {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("rabbitmq") {
+        return false;
+    }
+    conn.driver_profile
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("kafka"))
+        || conn.name.to_ascii_lowercase().contains("kafka")
+        || conn.port == 9092
+        || conn.port == 19092
+}
+
+pub fn is_mq_rabbitmq_config(conn: &ConnectionConfig) -> bool {
+    conn.db_type == DatabaseType::MessageQueue && !is_mq_kafka_config(conn)
+}
+
+pub fn v1_engine_for_config(conn: &ConnectionConfig) -> &'static V1EngineSpec {
+    if is_mariadb_config(conn) {
+        return v1_engine_by_key("mariadb");
+    }
+    if conn.db_type == DatabaseType::MessageQueue {
+        return if is_mq_kafka_config(conn) {
+            v1_engine_by_key("kafka")
+        } else {
+            v1_engine_by_key("rabbitmq")
+        };
+    }
+    V1_ENGINES
+        .iter()
+        .find(|e| e.db_type == conn.db_type && e.driver_profile.is_none())
+        .unwrap_or(&V1_ENGINES[0])
+}
+
+pub fn sql_dialect_for_config(conn: &ConnectionConfig) -> SqlDialect {
+    match conn.db_type {
+        DatabaseType::Postgres => SqlDialect::Postgres,
+        DatabaseType::Mysql => SqlDialect::Mysql,
+        DatabaseType::Sqlite => SqlDialect::Sqlite,
+        DatabaseType::SqlServer => SqlDialect::SqlServer,
+        DatabaseType::ClickHouse => SqlDialect::ClickHouse,
+        DatabaseType::Elasticsearch => SqlDialect::Elasticsearch,
+        DatabaseType::MongoDb => SqlDialect::MongoShell,
+        _ => SqlDialect::Generic,
+    }
+}
+
+pub fn dialect_key_for_db_type(db_type: DatabaseType) -> &'static str {
+    match db_type {
+        DatabaseType::Postgres => "postgres",
+        DatabaseType::Mysql => "mysql",
+        DatabaseType::Sqlite => "sqlite",
+        DatabaseType::SqlServer => "sqlserver",
+        DatabaseType::ClickHouse => "clickhouse",
+        DatabaseType::Elasticsearch => "elasticsearch",
+        DatabaseType::MongoDb => "mongodb",
+        DatabaseType::Redis => "redis",
+        DatabaseType::MessageQueue => "mq",
+        _ => "generic",
+    }
+}
+
+/// Parsed fields from a connection URI (`postgres://`, `mysql://`, `redis://`, `mongodb+srv://`, `jdbc:...`).
+#[derive(Clone, Debug)]
+pub struct ParsedConnectionUrl {
+    pub engine_key: &'static str,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub database: String,
+    pub ssl: bool,
+    pub raw_connection_string: Option<String>,
+}
+
+pub fn parse_connection_url(raw: &str) -> Result<ParsedConnectionUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a connection URL to parse".to_string());
+    }
+    let normalized = trimmed.strip_prefix("jdbc:").unwrap_or(trimmed);
+    let Some((scheme_raw, rest)) = normalized.split_once("://") else {
+        return Err("URL must include a scheme such as postgres://, mysql://, or redis://".to_string());
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (engine_key, mut ssl) = match scheme.as_str() {
+        "postgres" | "postgresql" => ("postgres", false),
+        "mysql" => ("mysql", false),
+        "mariadb" => ("mariadb", false),
+        "sqlite" | "file" => ("sqlite", false),
+        "sqlserver" | "mssql" => ("sqlserver", false),
+        "clickhouse" => ("clickhouse", false),
+        "clickhouses" => ("clickhouse", true),
+        "redis" => ("redis", false),
+        "rediss" => ("redis", true),
+        "mongodb" => ("mongodb", false),
+        "mongodb+srv" => ("mongodb", true),
+        "elasticsearch" | "http" => ("elasticsearch", false),
+        "https" => ("elasticsearch", true),
+        "kafka" => ("kafka", false),
+        "amqp" => ("rabbitmq", false),
+        "amqps" => ("rabbitmq", true),
+        other => return Err(format!("Unsupported URL scheme '{other}'")),
+    };
+
+    let spec = v1_engine_by_key(engine_key);
+    if engine_key == "sqlite" {
+        let path = rest.split('?').next().unwrap_or(rest).to_string();
+        return Ok(ParsedConnectionUrl {
+            engine_key,
+            host: path,
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            database: "main".to_string(),
+            ssl: false,
+            raw_connection_string: None,
+        });
+    }
+
+    let (before_query, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let query_lc = query_part.to_ascii_lowercase();
+    if query_lc.contains("ssl=true")
+        || query_lc.contains("sslmode=require")
+        || query_lc.contains("sslmode=verify")
+        || query_lc.contains("tls=true")
+    {
+        ssl = true;
+    }
+
+    let (authority, path_part) = before_query.split_once('/').unwrap_or((before_query, ""));
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+
+    let (username, password) = match userinfo {
+        Some(u) => match u.split_once(':') {
+            Some((user, pass)) => (percent_decode_basic(user), percent_decode_basic(pass)),
+            None => (percent_decode_basic(u), String::new()),
+        },
+        None => (String::new(), String::new()),
+    };
+
+    let first_hostport = hostport.split(',').next().unwrap_or(hostport);
+    let (host, port) = if let Some((h, p)) = first_hostport.rsplit_once(':') {
+        let parsed_port = p.parse::<u16>().unwrap_or(spec.default_port);
+        (h.trim_matches(['[', ']']).to_string(), parsed_port)
+    } else {
+        (first_hostport.trim_matches(['[', ']']).to_string(), spec.default_port)
+    };
+
+    let database = percent_decode_basic(path_part.trim_start_matches('/'));
+    let raw_connection_string = if scheme == "mongodb+srv" || hostport.contains(',') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
+
+    Ok(ParsedConnectionUrl {
+        engine_key,
+        host: if host.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            host
+        },
+        port,
+        username,
+        password,
+        database,
+        ssl,
+        raw_connection_string,
+    })
+}
+
+fn percent_decode_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Resolve the exact brand logo key (`postgres`, `mariadb`, `kafka`, `rabbitmq`, `mongodb`, `redis`, `clickhouse`, ...)
+/// for any DBX `ConnectionConfig`.
 pub fn db_logo_key_for_config(conn: &ConnectionConfig) -> &'static str {
     let name_lc = conn.name.to_ascii_lowercase();
     let profile_lc = conn
@@ -118,74 +568,28 @@ pub fn db_logo_key_for_config(conn: &ConnectionConfig) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
     match conn.db_type {
-        DatabaseType::Postgres => {
-            if profile_lc.contains("cockroach") || name_lc.contains("cockroach") {
-                "cockroachdb"
-            } else {
-                "postgres"
-            }
-        }
+        DatabaseType::Postgres => "postgres",
         DatabaseType::Mysql => {
             if profile_lc.contains("maria") || name_lc.contains("maria") {
                 "mariadb"
-            } else if profile_lc.contains("dolt") || name_lc.contains("dolt") {
-                "dolt"
             } else {
                 "mysql"
             }
         }
         DatabaseType::Sqlite => "sqlite",
         DatabaseType::SqlServer => "sqlserver",
-        DatabaseType::DuckDb => "duckdb",
         DatabaseType::Redis => "redis",
         DatabaseType::MongoDb => "mongodb",
         DatabaseType::ClickHouse => "clickhouse",
-        DatabaseType::Oracle => "oracle",
         DatabaseType::Elasticsearch => "elasticsearch",
-        DatabaseType::Meilisearch => "meilisearch",
-        DatabaseType::Solr => "solr",
-        DatabaseType::Qdrant => "qdrant",
-        DatabaseType::Milvus => "milvus",
-        DatabaseType::Weaviate => "weaviate",
-        DatabaseType::ChromaDb => "chromadb",
-        DatabaseType::Etcd => "etcd",
-        DatabaseType::Consul => "consul",
-        DatabaseType::ZooKeeper => "zookeeper",
-        DatabaseType::Nacos => "nacos",
-        DatabaseType::Mqtt => "mqtt",
-        DatabaseType::Cassandra => "cassandra",
-        DatabaseType::DynamoDb => "dynamodb",
-        DatabaseType::Snowflake => "snowflake",
-        DatabaseType::Bigquery => "bigquery",
-        DatabaseType::Neo4j => "neo4j",
-        DatabaseType::InfluxDb => "influxdb",
-        DatabaseType::Hbase => "hbase",
-        _ => {
-            let ext = conn
-                .external_config
-                .as_ref()
-                .map(|v| v.to_string().to_ascii_lowercase())
-                .unwrap_or_default();
-            if ext.contains("rabbitmq")
-                || name_lc.contains("rabbit")
-                || conn.port == 15672
-                || conn.port == 5672
-            {
-                "rabbitmq"
-            } else if ext.contains("rocketmq") || name_lc.contains("rocket") {
-                "rocketmq"
-            } else if ext.contains("kafka")
-                || name_lc.contains("kafka")
-                || conn.port == 9092
-                || conn.port == 19092
-            {
+        DatabaseType::MessageQueue => {
+            if is_mq_kafka_config(conn) {
                 "kafka"
-            } else if name_lc.contains("cockroach") {
-                "cockroachdb"
             } else {
-                "postgres"
+                "rabbitmq"
             }
         }
+        _ => "postgres",
     }
 }
 
@@ -195,23 +599,11 @@ pub fn db_logo_key_for_type(db_type: DatabaseType) -> &'static str {
         DatabaseType::Mysql => "mysql",
         DatabaseType::Sqlite => "sqlite",
         DatabaseType::SqlServer => "sqlserver",
-        DatabaseType::DuckDb => "duckdb",
         DatabaseType::Redis => "redis",
         DatabaseType::MongoDb => "mongodb",
         DatabaseType::ClickHouse => "clickhouse",
-        DatabaseType::Oracle => "oracle",
         DatabaseType::Elasticsearch => "elasticsearch",
-        DatabaseType::Meilisearch => "meilisearch",
-        DatabaseType::Solr => "solr",
-        DatabaseType::Qdrant => "qdrant",
-        DatabaseType::Milvus => "milvus",
-        DatabaseType::Weaviate => "weaviate",
-        DatabaseType::ChromaDb => "chromadb",
-        DatabaseType::Etcd => "etcd",
-        DatabaseType::Consul => "consul",
-        DatabaseType::ZooKeeper => "zookeeper",
-        DatabaseType::Nacos => "nacos",
-        DatabaseType::Mqtt => "mqtt",
+        DatabaseType::MessageQueue => "kafka",
         _ => "postgres",
     }
 }
@@ -295,10 +687,12 @@ pub struct ConnectionFormDraft {
     pub id: Option<String>,
     pub name: String,
     pub db_type: DatabaseType,
+    pub driver_profile: Option<String>,
     pub host: String,
     pub port: u16,
     pub username: String,
     pub password: String,
+    pub save_password: bool,
     pub database: Option<String>,
     pub color: Option<String>,
     pub read_only: bool,
@@ -317,14 +711,15 @@ pub struct ConnectionFormDraft {
     pub ca_cert_path: String,
     pub client_cert_path: String,
     pub client_key_path: String,
-    // Advanced
+    // Advanced & Engine-Specific
     pub connect_timeout_secs: u64,
     pub query_timeout_secs: u64,
     pub connection_string: Option<String>,
     pub init_script: Option<String>,
+    pub external_config: Option<serde_json::Value>,
 }
 
-/// Build a canonicalized `ConnectionConfig` preserving all SSH, SSL/TLS, and Advanced settings.
+/// Build a canonicalized `ConnectionConfig` preserving all SSH, SSL/TLS, Engine-Specific, and Advanced settings.
 pub fn build_full_connection_config(
     draft: &ConnectionFormDraft,
     base: Option<&ConnectionConfig>,
@@ -352,10 +747,16 @@ pub fn build_full_connection_config(
     }
     cfg.name = draft.name.trim().to_string();
     cfg.db_type = draft.db_type;
+    cfg.driver_profile = draft.driver_profile.clone();
     cfg.host = draft.host.trim().to_string();
     cfg.port = draft.port;
     cfg.username = draft.username.trim().to_string();
-    cfg.password = draft.password.clone();
+    cfg.save_password = draft.save_password;
+    cfg.password = if draft.save_password {
+        draft.password.clone()
+    } else {
+        String::new()
+    };
     cfg.database = draft
         .database
         .as_deref()
@@ -387,6 +788,9 @@ pub fn build_full_connection_config(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if let Some(ext) = &draft.external_config {
+        cfg.external_config = Some(ext.clone());
+    }
 
     // SSH Tunnel transport layer
     cfg.transport_layers
@@ -441,10 +845,12 @@ pub fn build_connection_config(
             id,
             name: name.to_string(),
             db_type,
+            driver_profile: None,
             host: host.to_string(),
             port,
             username: username.to_string(),
             password: password.to_string(),
+            save_password: true,
             database: database.map(str::to_string),
             color: None,
             read_only: false,
@@ -465,6 +871,7 @@ pub fn build_connection_config(
             query_timeout_secs: 30,
             connection_string: None,
             init_script: None,
+            external_config: None,
         },
         None,
     )
@@ -503,16 +910,37 @@ pub async fn save_connection_config(
     Ok(all)
 }
 
+/// Duplicate a saved connection with a fresh UUID and "(Copy)" suffix.
+pub async fn duplicate_connection_config(
+    state: &Arc<AppState>,
+    source: &ConnectionConfig,
+) -> Result<(ConnectionConfig, Vec<ConnectionConfig>), String> {
+    let mut cloned = source.clone();
+    cloned.id = format!("conn-{}", uuid::Uuid::new_v4());
+    cloned.name = format!("{} (Copy)", source.name.trim());
+    let all = save_connection_config(state, cloned.clone()).await?;
+    Ok((cloned, all))
+}
+
 /// Delete a saved connection from DBX `Storage`.
 pub async fn delete_connection_config(
     state: &Arc<AppState>,
     connection_id: &str,
 ) -> Result<Vec<ConnectionConfig>, String> {
+    disconnect_connection(state, connection_id).await;
     let mut all = state.storage.load_connections().await.unwrap_or_default();
     all.retain(|c| c.id != connection_id);
     state.storage.save_connections(&all).await?;
     state.configs.write().await.remove(connection_id);
     Ok(all)
+}
+
+/// Close all cached pools and MQ adapters for a connection.
+pub async fn disconnect_connection(state: &Arc<AppState>, connection_id: &str) {
+    state.drop_connection_pools_without_close(connection_id).await;
+    #[cfg(feature = "mq-admin")]
+    state.mq_registry.drop_connection(connection_id).await;
+    state.write_unlock_windows.lock(connection_id).await;
 }
 
 /// Test a live connection directly through `dbx-core` and report latency.
@@ -531,6 +959,22 @@ pub async fn test_connection_config(
         .await
         .insert(probe_id.clone(), probe.clone());
 
+    if probe.db_type == DatabaseType::MessageQueue {
+        #[cfg(feature = "mq-admin")]
+        let outcome = dbx_core::mq::service::mq_test_connection_core(state, &probe_id).await;
+        #[cfg(not(feature = "mq-admin"))]
+        let outcome: Result<String, String> = Err("MQ admin feature is disabled".to_string());
+
+        state.configs.write().await.remove(&probe_id);
+        #[cfg(feature = "mq-admin")]
+        state.mq_registry.drop_connection(&probe_id).await;
+
+        return outcome.map(|info| {
+            let ver = info.server_version.unwrap_or_else(|| "online".to_string());
+            format!("Connected ({ver}) in {} ms", started.elapsed().as_millis())
+        });
+    }
+
     let db = probe
         .database
         .as_deref()
@@ -539,10 +983,267 @@ pub async fn test_connection_config(
         .or_else(|| (probe.db_type == DatabaseType::Sqlite).then_some("main"));
 
     let outcome = state.get_or_create_pool(&probe_id, db).await;
+    state.drop_connection_pools_without_close(&probe_id).await;
     state.configs.write().await.remove(&probe_id);
 
     outcome.map(|_| format!("Connected in {} ms", started.elapsed().as_millis()))
 }
+
+// ───────────────────── SQL Safety, Risk & Parameter Detection ─────────────────────
+
+#[derive(Clone, Debug)]
+pub struct SqlRiskReport {
+    pub is_write: bool,
+    pub is_dangerous: bool,
+    pub risk_label: String,
+    pub reason: String,
+}
+
+/// Inspect SQL text for write operations and high-risk statements (DROP, TRUNCATE, unguarded DELETE/UPDATE).
+pub fn assess_sql_risk(sql: &str, db_type: DatabaseType) -> SqlRiskReport {
+    let dialect_name = dialect_key_for_db_type(db_type);
+    let risk = dbx_core::sql_risk::classify_sql_risk(sql, dialect_name)
+        .unwrap_or(dbx_core::sql_risk::SqlRisk::Write);
+    let is_write = !matches!(risk, dbx_core::sql_risk::SqlRisk::ReadOnly);
+
+    let stripped = strip_sql_comments_and_strings(sql);
+    let upper = stripped.to_ascii_uppercase();
+
+    let mut is_dangerous = false;
+    let mut reason = String::new();
+
+    if upper.contains("DROP TABLE")
+        || upper.contains("DROP DATABASE")
+        || upper.contains("DROP SCHEMA")
+        || upper.contains("DROP INDEX")
+        || upper.contains("DROP VIEW")
+    {
+        is_dangerous = true;
+        reason = "Statement drops a database object permanently.".to_string();
+    } else if upper.contains("TRUNCATE ") {
+        is_dangerous = true;
+        reason = "TRUNCATE removes all rows from the target table.".to_string();
+    } else if upper.contains("DELETE FROM") && !upper.contains("WHERE") {
+        is_dangerous = true;
+        reason = "DELETE statement has no WHERE clause and will delete every row.".to_string();
+    } else if upper.contains("UPDATE ") && upper.contains(" SET ") && !upper.contains("WHERE") {
+        is_dangerous = true;
+        reason = "UPDATE statement has no WHERE clause and will modify every row.".to_string();
+    } else if upper.contains("FLUSHALL") || upper.contains("FLUSHDB") {
+        is_dangerous = true;
+        reason = "Command flushes Redis database contents.".to_string();
+    }
+
+    SqlRiskReport {
+        is_write,
+        is_dangerous,
+        risk_label: format!("{risk:?}"),
+        reason,
+    }
+}
+
+fn strip_sql_comments_and_strings(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if ch == '-' && next == Some('-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            out.push(' ');
+            continue;
+        }
+        if ch == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str("''");
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Detect named SQL parameters (`:name`, `${name}`) outside comments and string literals.
+pub fn extract_sql_parameters(sql: &str) -> Vec<String> {
+    let stripped = strip_sql_comments_and_strings(sql);
+    let mut found = Vec::new();
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip PostgreSQL type casts `::type`
+        if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b':' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if end > start && !bytes[start].is_ascii_digit() {
+                let name = stripped[start..end].to_string();
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let start = i + 2;
+            if let Some(rel_end) = stripped[start..].find('}') {
+                let name = stripped[start..start + rel_end].trim().to_string();
+                if !name.is_empty() && !found.contains(&name) {
+                    found.push(name);
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Substitute `:name` and `${name}` placeholders with user-supplied values.
+pub fn substitute_sql_parameters(sql: &str, values: &HashMap<String, String>) -> String {
+    let mut out = sql.to_string();
+    for (k, v) in values {
+        out = out.replace(&format!("${{{k}}}"), v);
+        // Replace :k when not preceded by ':' and not followed by identifier char
+        let needle = format!(":{k}");
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find(&needle) {
+            let prev_is_colon = pos > 0 && rest.as_bytes()[pos - 1] == b':';
+            let after_idx = pos + needle.len();
+            let next_is_ident = rest
+                .as_bytes()
+                .get(after_idx)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if prev_is_colon || next_is_ident {
+                rebuilt.push_str(&rest[..after_idx]);
+            } else {
+                rebuilt.push_str(&rest[..pos]);
+                rebuilt.push_str(v);
+            }
+            rest = &rest[after_idx..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
+}
+
+/// Temporarily unlock writes on a read-only connection for 60s (1 min) or 300s (5 min).
+pub async fn unlock_connection_writes(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    duration_secs: u64,
+) -> Result<u64, String> {
+    dbx_core::query::unlock_connection_writes_core(state, connection_id, duration_secs).await
+}
+
+pub async fn lock_connection_writes(state: &Arc<AppState>, connection_id: &str) {
+    state.write_unlock_windows.lock(connection_id).await;
+}
+
+pub async fn write_unlock_remaining_ms(state: &Arc<AppState>, connection_id: &str) -> u64 {
+    state.write_unlock_windows.remaining_ms(connection_id).await
+}
+
+// ───────────────────── Manual Transactions ─────────────────────
+
+pub async fn begin_manual_transaction(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+) -> Result<String, String> {
+    dbx_core::query::begin_manual_transaction(state, connection_id, database, schema, None).await
+}
+
+pub async fn execute_in_manual_transaction(
+    state: &Arc<AppState>,
+    txn_session_id: &str,
+    sql: &str,
+    database: &str,
+    schema: Option<&str>,
+    max_rows: usize,
+) -> Result<Arc<QueryResult>, String> {
+    let mut results = dbx_core::query::execute_in_manual_transaction(
+        state,
+        txn_session_id,
+        sql,
+        database,
+        schema,
+        Some(max_rows),
+    )
+    .await?;
+    Ok(Arc::new(results.pop().unwrap_or_else(|| QueryResult {
+        deferred_large_value_cells: Vec::new(),
+        columns: Vec::new(),
+        column_types: Vec::new(),
+        column_sortables: Vec::new(),
+        spatial_columns: Vec::new(),
+        spatial_values: Vec::new(),
+        rows: Vec::new(),
+        raw_key_cells: Vec::new(),
+        affected_rows: 0,
+        execution_time_ms: 0,
+        server_execute_time_us: None,
+        query_timings_ms: None,
+        truncated: false,
+        session_id: None,
+        has_more: false,
+        elasticsearch_raw_body: None,
+        messages: Vec::new(),
+    })))
+}
+
+pub async fn commit_manual_transaction(
+    state: &Arc<AppState>,
+    txn_session_id: &str,
+) -> Result<QueryResult, String> {
+    dbx_core::query::commit_manual_transaction(state, txn_session_id).await
+}
+
+pub async fn rollback_manual_transaction(
+    state: &Arc<AppState>,
+    txn_session_id: &str,
+) -> Result<QueryResult, String> {
+    dbx_core::query::rollback_manual_transaction(state, txn_session_id).await
+}
+
+// ───────────────────── Settings Persistence ─────────────────────
 
 /// Load DBX DesktopSettings & AppAppearanceSettings directly from `dbx.db`.
 pub async fn load_settings_bundle(
@@ -603,7 +1304,7 @@ pub async fn ensure_demo_sqlite_connection(
 
     let config = build_connection_config(
         Some(format!("gpui-demo-{}", uuid::Uuid::new_v4())),
-        "GPUI SQLite Playground",
+        "DBX SQLite Playground",
         DatabaseType::Sqlite,
         &demo_path_str,
         0,
@@ -619,6 +1320,7 @@ pub async fn ensure_demo_sqlite_connection(
         "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, plan TEXT NOT NULL, created_at TEXT NOT NULL);",
         "CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, price_cents INTEGER NOT NULL);",
         "CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, product_id INTEGER NOT NULL, quantity INTEGER NOT NULL, total_cents INTEGER NOT NULL, status TEXT NOT NULL, note TEXT);",
+        "CREATE VIEW IF NOT EXISTS active_enterprise_users AS SELECT id, name, email FROM users WHERE plan = 'enterprise';",
         "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 500) \
          INSERT OR IGNORE INTO users (id, name, email, plan, created_at) \
          SELECT x, 'User ' || x, 'user' || x || '@dbx.local', \
@@ -646,6 +1348,13 @@ pub async fn ensure_demo_sqlite_connection(
     Ok(config)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SchemaObjectsSnapshot {
+    pub functions: Vec<FunctionInfo>,
+    pub sequences: Vec<SequenceInfo>,
+    pub extensions: Vec<ExtensionInfo>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ConnectionSchemaSnapshot {
     pub databases: Vec<DatabaseInfo>,
@@ -653,9 +1362,10 @@ pub struct ConnectionSchemaSnapshot {
     pub schemas: Vec<String>,
     pub active_schema: Option<String>,
     pub tables: Vec<TableInfo>,
+    pub objects: SchemaObjectsSnapshot,
 }
 
-/// Connect directly via `dbx-core` and fetch databases, schemas, and tables (or collections/redis dbs) in-process.
+/// Connect directly via `dbx-core` and fetch databases, schemas, tables/collections/indices/topics for all 11 engines.
 pub async fn connect_and_load_schema(
     state: &Arc<AppState>,
     config: &ConnectionConfig,
@@ -666,14 +1376,40 @@ pub async fn connect_and_load_schema(
         .await
         .insert(config.id.clone(), config.clone());
 
-    if config.db_type == DatabaseType::Redis {
-        state.get_or_create_pool(&config.id, None).await?;
-        let redis_dbs = dbx_core::redis_ops::redis_list_databases_core(state, &config.id)
+    match config.db_type {
+        DatabaseType::MessageQueue => {
+            Box::pin(connect_mq_schema(state, config)).await
+        }
+        DatabaseType::Elasticsearch => {
+            Box::pin(connect_es_schema(state, config)).await
+        }
+        DatabaseType::Redis => {
+            Box::pin(connect_redis_schema(state, config)).await
+        }
+        DatabaseType::MongoDb => {
+            Box::pin(connect_mongo_schema(state, config)).await
+        }
+        _ => Box::pin(connect_sql_schema(state, config)).await,
+    }
+}
+
+async fn connect_mq_schema(
+    state: &Arc<AppState>,
+    config: &ConnectionConfig,
+) -> Result<ConnectionSchemaSnapshot, String> {
+    #[cfg(feature = "mq-admin")]
+    {
+        let _ = dbx_core::mq::service::mq_test_connection_core(state, &config.id).await?;
+        let namespaces = dbx_core::mq::service::mq_list_namespaces_core(state, &config.id, "default")
             .await
             .unwrap_or_default();
-        let databases: Vec<DatabaseInfo> = if redis_dbs.is_empty() {
+        let databases: Vec<DatabaseInfo> = if namespaces.is_empty() {
             vec![DatabaseInfo {
-                name: "db0".to_string(),
+                name: if is_mq_rabbitmq_config(config) {
+                    "/".to_string()
+                } else {
+                    "cluster".to_string()
+                },
                 size_bytes: None,
                 created_at: None,
                 updated_at: None,
@@ -683,14 +1419,14 @@ pub async fn connect_and_load_schema(
                 compatibility_mode: None,
             }]
         } else {
-            redis_dbs
+            namespaces
                 .into_iter()
-                .map(|d| DatabaseInfo {
-                    name: format!("db{}", d.db),
+                .map(|ns| DatabaseInfo {
+                    name: ns.namespace,
                     size_bytes: None,
                     created_at: None,
                     updated_at: None,
-                    comment: d.keys.map(|k| format!("{k} keys")),
+                    comment: None,
                     default_charset: None,
                     default_collation: None,
                     compatibility_mode: None,
@@ -700,55 +1436,30 @@ pub async fn connect_and_load_schema(
         let active_database = databases
             .first()
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| "db0".to_string());
-        return Ok(ConnectionSchemaSnapshot {
-            databases,
-            active_database,
-            schemas: Vec::new(),
-            active_schema: None,
-            tables: Vec::new(),
-        });
-    }
-
-    if config.db_type == DatabaseType::MongoDb {
-        state.get_or_create_pool(&config.id, None).await?;
-        let mongo_dbs = dbx_core::mongo_ops::mongo_list_databases_core(state, &config.id)
-            .await
-            .unwrap_or_default();
-        let databases: Vec<DatabaseInfo> = mongo_dbs
-            .into_iter()
-            .map(|name| DatabaseInfo {
-                name,
-                size_bytes: None,
-                created_at: None,
-                updated_at: None,
-                comment: None,
-                default_charset: None,
-                default_collation: None,
-                compatibility_mode: None,
-            })
-            .collect();
-        let active_database = config
-            .database
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| databases.first().map(|d| d.name.clone()))
-            .unwrap_or_else(|| "admin".to_string());
-        let cols = dbx_core::mongo_ops::mongo_list_collections_core(
+            .unwrap_or_else(|| "/".to_string());
+        let topics = dbx_core::mq::service::mq_list_topics_core(
             state,
             &config.id,
-            &active_database,
+            dbx_core::mq::NamespaceRef {
+                tenant: "default".to_string(),
+                namespace: active_database.clone(),
+            },
+            dbx_core::mq::ListTopicsOpts {
+                include_non_persistent: false,
+            },
         )
         .await
         .unwrap_or_default();
-        let tables = cols
+        let tables = topics
             .into_iter()
-            .map(|c| TableInfo {
-                name: c.name,
-                table_type: "COLLECTION".to_string(),
-                comment: None,
+            .map(|t| TableInfo {
+                name: t.short_name,
+                table_type: if is_mq_rabbitmq_config(config) {
+                    "QUEUE".to_string()
+                } else {
+                    "TOPIC".to_string()
+                },
+                comment: t.partitions.map(|p| format!("{p} partitions")),
                 valid: None,
                 parent_schema: None,
                 parent_name: None,
@@ -760,9 +1471,160 @@ pub async fn connect_and_load_schema(
             schemas: Vec::new(),
             active_schema: None,
             tables,
+            objects: SchemaObjectsSnapshot::default(),
         });
     }
+    #[cfg(not(feature = "mq-admin"))]
+    Err("MQ admin feature is disabled".to_string())
+}
 
+async fn connect_es_schema(
+    state: &Arc<AppState>,
+    config: &ConnectionConfig,
+) -> Result<ConnectionSchemaSnapshot, String> {
+    Box::pin(state.get_or_create_pool(&config.id, None)).await?;
+    let indices = dbx_core::document_ops::list_collections_core(state, &config.id, "")
+        .await
+        .unwrap_or_default();
+    let tables: Vec<TableInfo> = indices
+        .into_iter()
+        .map(|c| TableInfo {
+            name: c.name,
+            table_type: "INDEX".to_string(),
+            comment: None,
+            valid: None,
+            parent_schema: None,
+            parent_name: None,
+        })
+        .collect();
+    Ok(ConnectionSchemaSnapshot {
+        databases: vec![DatabaseInfo {
+            name: "indices".to_string(),
+            size_bytes: None,
+            created_at: None,
+            updated_at: None,
+            comment: Some(format!("{} indices", tables.len())),
+            default_charset: None,
+            default_collation: None,
+            compatibility_mode: None,
+        }],
+        active_database: "indices".to_string(),
+        schemas: Vec::new(),
+        active_schema: None,
+        tables,
+        objects: SchemaObjectsSnapshot::default(),
+    })
+}
+
+async fn connect_redis_schema(
+    state: &Arc<AppState>,
+    config: &ConnectionConfig,
+) -> Result<ConnectionSchemaSnapshot, String> {
+    Box::pin(state.get_or_create_pool(&config.id, None)).await?;
+    let redis_dbs = dbx_core::redis_ops::redis_list_databases_core(state, &config.id)
+        .await
+        .unwrap_or_default();
+    let databases: Vec<DatabaseInfo> = if redis_dbs.is_empty() {
+        vec![DatabaseInfo {
+            name: "db0".to_string(),
+            size_bytes: None,
+            created_at: None,
+            updated_at: None,
+            comment: None,
+            default_charset: None,
+            default_collation: None,
+            compatibility_mode: None,
+        }]
+    } else {
+        redis_dbs
+            .into_iter()
+            .map(|d| DatabaseInfo {
+                name: format!("db{}", d.db),
+                size_bytes: None,
+                created_at: None,
+                updated_at: None,
+                comment: d.keys.map(|k| format!("{k} keys")),
+                default_charset: None,
+                default_collation: None,
+                compatibility_mode: None,
+            })
+            .collect()
+    };
+    let active_database = databases
+        .first()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "db0".to_string());
+    Ok(ConnectionSchemaSnapshot {
+        databases,
+        active_database,
+        schemas: Vec::new(),
+        active_schema: None,
+        tables: Vec::new(),
+        objects: SchemaObjectsSnapshot::default(),
+    })
+}
+
+async fn connect_mongo_schema(
+    state: &Arc<AppState>,
+    config: &ConnectionConfig,
+) -> Result<ConnectionSchemaSnapshot, String> {
+    Box::pin(state.get_or_create_pool(&config.id, None)).await?;
+    let mongo_dbs = dbx_core::mongo_ops::mongo_list_databases_core(state, &config.id)
+        .await
+        .unwrap_or_default();
+    let databases: Vec<DatabaseInfo> = mongo_dbs
+        .into_iter()
+        .map(|name| DatabaseInfo {
+            name,
+            size_bytes: None,
+            created_at: None,
+            updated_at: None,
+            comment: None,
+            default_charset: None,
+            default_collation: None,
+            compatibility_mode: None,
+        })
+        .collect();
+    let active_database = config
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| databases.first().map(|d| d.name.clone()))
+        .unwrap_or_else(|| "admin".to_string());
+    let cols = dbx_core::mongo_ops::mongo_list_collections_core(
+        state,
+        &config.id,
+        &active_database,
+    )
+    .await
+    .unwrap_or_default();
+    let tables = cols
+        .into_iter()
+        .map(|c| TableInfo {
+            name: c.name,
+            table_type: "COLLECTION".to_string(),
+            comment: None,
+            valid: None,
+            parent_schema: None,
+            parent_name: None,
+        })
+        .collect();
+    Ok(ConnectionSchemaSnapshot {
+        databases,
+        active_database,
+        schemas: Vec::new(),
+        active_schema: None,
+        tables,
+        objects: SchemaObjectsSnapshot::default(),
+    })
+}
+
+async fn connect_sql_schema(
+    state: &Arc<AppState>,
+    config: &ConnectionConfig,
+) -> Result<ConnectionSchemaSnapshot, String> {
     let configured_db = config
         .database
         .as_deref()
@@ -775,7 +1637,7 @@ pub async fn connect_and_load_schema(
         None => None,
     };
 
-    state.get_or_create_pool(&config.id, initial_db).await?;
+    Box::pin(state.get_or_create_pool(&config.id, initial_db)).await?;
 
     let databases = dbx_core::schema::list_databases_core(state, &config.id)
         .await
@@ -817,7 +1679,7 @@ pub async fn connect_and_load_schema(
         &active_database,
         schema_arg,
         None,
-        Some(500),
+        Some(1000),
         None,
         None,
         None,
@@ -825,16 +1687,49 @@ pub async fn connect_and_load_schema(
     .await
     .unwrap_or_default();
 
+    let objects = load_schema_objects(state, &config.id, &active_database, schema_arg).await;
+
     Ok(ConnectionSchemaSnapshot {
         databases,
         active_database,
         schemas,
         active_schema,
         tables,
+        objects,
     })
 }
 
-/// Lazily load schemas & tables (or MongoDB collections) for a specific database node.
+/// Load functions/procedures, sequences, and extensions for a database/schema.
+pub async fn load_schema_objects(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+) -> SchemaObjectsSnapshot {
+    let functions = dbx_core::schema::list_functions_core(state, connection_id, database, schema)
+        .await
+        .unwrap_or_default();
+    let sequences =
+        dbx_core::schema::list_sequences_core(state, connection_id, database, schema, false)
+            .await
+            .unwrap_or_default();
+    let extensions = dbx_core::schema::list_extensions_core(
+        state,
+        connection_id,
+        database,
+        (!schema.is_empty()).then_some(schema),
+    )
+    .await
+    .unwrap_or_default();
+
+    SchemaObjectsSnapshot {
+        functions,
+        sequences,
+        extensions,
+    }
+}
+
+/// Lazily load schemas & tables (or MongoDB collections / ES indices / MQ topics) for a specific database node.
 pub async fn load_database_tables(
     state: &Arc<AppState>,
     connection_id: &str,
@@ -859,6 +1754,51 @@ pub async fn load_database_tables(
         return Ok((Vec::new(), None, tables));
     }
 
+    if db_type == DatabaseType::Elasticsearch {
+        let cols =
+            dbx_core::document_ops::list_collections_core(state, connection_id, database).await?;
+        let tables = cols
+            .into_iter()
+            .map(|c| TableInfo {
+                name: c.name,
+                table_type: "INDEX".to_string(),
+                comment: None,
+                valid: None,
+                parent_schema: None,
+                parent_name: None,
+            })
+            .collect();
+        return Ok((Vec::new(), None, tables));
+    }
+
+    #[cfg(feature = "mq-admin")]
+    if db_type == DatabaseType::MessageQueue {
+        let topics = dbx_core::mq::service::mq_list_topics_core(
+            state,
+            connection_id,
+            dbx_core::mq::NamespaceRef {
+                tenant: "default".to_string(),
+                namespace: database.to_string(),
+            },
+            dbx_core::mq::ListTopicsOpts {
+                include_non_persistent: false,
+            },
+        )
+        .await?;
+        let tables = topics
+            .into_iter()
+            .map(|t| TableInfo {
+                name: t.short_name,
+                table_type: "TOPIC".to_string(),
+                comment: t.partitions.map(|p| format!("{p} partitions")),
+                valid: None,
+                parent_schema: None,
+                parent_name: None,
+            })
+            .collect();
+        return Ok((Vec::new(), None, tables));
+    }
+
     let schemas = dbx_core::schema::list_schemas_core(state, connection_id, database)
         .await
         .unwrap_or_default();
@@ -873,7 +1813,7 @@ pub async fn load_database_tables(
         database,
         active_schema.as_deref().unwrap_or(""),
         None,
-        Some(500),
+        Some(1000),
         None,
         None,
         None,
@@ -895,7 +1835,7 @@ pub async fn load_tables_for_schema(
         database,
         schema,
         None,
-        Some(500),
+        Some(1000),
         None,
         None,
         None,
@@ -914,7 +1854,30 @@ pub async fn load_table_columns(
     dbx_core::schema::get_columns_core(state, connection_id, database, schema, table).await
 }
 
-/// Load full table structure (columns, indexes, foreign keys, and CREATE TABLE DDL) in-process.
+/// Fetch object DDL/source (view, procedure, function, trigger).
+pub async fn load_object_source(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+    kind: ObjectSourceKind,
+) -> Result<String, String> {
+    dbx_core::schema::get_object_source_core(
+        state,
+        connection_id,
+        database,
+        schema,
+        name,
+        kind,
+        None,
+        None,
+    )
+    .await
+    .map(|o| o.source)
+}
+
+/// Load full table structure (columns, indexes, foreign keys, constraints, triggers, and DDL) in-process.
 pub async fn load_table_structure(
     state: &Arc<AppState>,
     connection_id: &str,
@@ -930,6 +1893,14 @@ pub async fn load_table_structure(
             .unwrap_or_default();
     let foreign_keys: Vec<ForeignKeyInfo> =
         dbx_core::schema::list_foreign_keys_core(state, connection_id, database, schema, table)
+            .await
+            .unwrap_or_default();
+    let _constraints: Vec<ConstraintInfo> =
+        dbx_core::schema::list_constraints_core(state, connection_id, database, schema, table)
+            .await
+            .unwrap_or_default();
+    let _triggers: Vec<TriggerInfo> =
+        dbx_core::schema::list_triggers_core(state, connection_id, database, schema, table)
             .await
             .unwrap_or_default();
     let ddl = dbx_core::schema::get_table_ddl_core(
@@ -953,6 +1924,96 @@ pub async fn load_table_structure(
     })
 }
 
+/// Compute exact COUNT(*) for a table with optional server WHERE clause.
+pub async fn load_exact_row_count(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db_type: DatabaseType,
+    database: &str,
+    schema: Option<&str>,
+    table: &str,
+    where_clause: &str,
+) -> Result<u64, String> {
+    let dialect = dialect_key_for_db_type(db_type);
+    let target = match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!(
+            "{}.{}",
+            dbx_gpui_grid::quote_ident_for_dialect(sc, dialect),
+            dbx_gpui_grid::quote_ident_for_dialect(table, dialect)
+        ),
+        None => dbx_gpui_grid::quote_ident_for_dialect(table, dialect),
+    };
+    let mut sql = format!("SELECT COUNT(*) AS total_rows FROM {target}");
+    if !where_clause.trim().is_empty() {
+        sql.push_str(&format!(" WHERE {}", where_clause.trim()));
+    }
+    let res = execute_sql(state, connection_id, database, schema, &sql, None, 10).await?;
+    let val = res
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .map(|v| match v {
+            serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+            serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+            _ => 0,
+        })
+        .unwrap_or(0);
+    Ok(val)
+}
+
+/// Build a dialect-aware table preview SELECT query with WHERE, ORDER BY, LIMIT, and OFFSET.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_select_sql(
+    db_type: DatabaseType,
+    schema: Option<&str>,
+    table: &str,
+    where_clause: &str,
+    order_by: &str,
+    limit: usize,
+    offset: usize,
+) -> String {
+    let dialect = dialect_key_for_db_type(db_type);
+    let target = match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!(
+            "{}.{}",
+            dbx_gpui_grid::quote_ident_for_dialect(sc, dialect),
+            dbx_gpui_grid::quote_ident_for_dialect(table, dialect)
+        ),
+        None => dbx_gpui_grid::quote_ident_for_dialect(table, dialect),
+    };
+
+    let mut sql = if db_type == DatabaseType::SqlServer && offset == 0 {
+        format!("SELECT TOP {limit} * FROM {target}")
+    } else {
+        format!("SELECT * FROM {target}")
+    };
+
+    if !where_clause.trim().is_empty() {
+        sql.push_str(&format!(" WHERE {}", where_clause.trim()));
+    }
+
+    if !order_by.trim().is_empty() {
+        sql.push_str(&format!(" ORDER BY {}", order_by.trim()));
+    } else if db_type == DatabaseType::SqlServer && offset > 0 {
+        sql.push_str(" ORDER BY (SELECT NULL)");
+    }
+
+    if db_type == DatabaseType::SqlServer {
+        if offset > 0 {
+            sql.push_str(&format!(
+                " OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            ));
+        }
+    } else {
+        sql.push_str(&format!(" LIMIT {limit}"));
+        if offset > 0 {
+            sql.push_str(&format!(" OFFSET {offset}"));
+        }
+    }
+    sql.push(';');
+    sql
+}
+
 /// Extract statement at cursor using DBX's native Rust SQL splitter (`dbx-sql`).
 pub fn extract_statement_at_cursor(sql: &str, cursor_byte: usize, db_type: DatabaseType) -> String {
     let found = dbx_sql::sql::find_statement_at_cursor_for_database(sql, cursor_byte, db_type);
@@ -964,8 +2025,12 @@ pub fn extract_statement_at_cursor(sql: &str, cursor_byte: usize, db_type: Datab
     }
 }
 
-/// Build an engine-appropriate EXPLAIN statement for the given SQL query.
-pub fn build_explain_sql(db_type: DatabaseType, sql: &str) -> String {
+/// Build an engine-appropriate EXPLAIN (or EXPLAIN ANALYZE) statement for the given SQL query.
+pub fn build_explain_sql_with_analyze(
+    db_type: DatabaseType,
+    sql: &str,
+    analyze: bool,
+) -> String {
     let trimmed = sql.trim().trim_end_matches(';');
     let upper = trimmed.to_ascii_uppercase();
     if upper.starts_with("EXPLAIN ") {
@@ -973,11 +2038,27 @@ pub fn build_explain_sql(db_type: DatabaseType, sql: &str) -> String {
     }
     match db_type {
         DatabaseType::Sqlite => format!("EXPLAIN QUERY PLAN {trimmed}"),
-        DatabaseType::Postgres => format!("EXPLAIN (COSTS, VERBOSE) {trimmed}"),
-        DatabaseType::Mysql => format!("EXPLAIN {trimmed}"),
-        DatabaseType::DuckDb => format!("EXPLAIN {trimmed}"),
+        DatabaseType::Postgres => {
+            if analyze {
+                format!("EXPLAIN (ANALYZE, BUFFERS, COSTS, VERBOSE, FORMAT JSON) {trimmed}")
+            } else {
+                format!("EXPLAIN (COSTS, VERBOSE, FORMAT JSON) {trimmed}")
+            }
+        }
+        DatabaseType::Mysql => {
+            if analyze {
+                format!("EXPLAIN ANALYZE {trimmed}")
+            } else {
+                format!("EXPLAIN FORMAT=JSON {trimmed}")
+            }
+        }
+        DatabaseType::ClickHouse => format!("EXPLAIN PLAN {trimmed}"),
         _ => format!("EXPLAIN {trimmed}"),
     }
+}
+
+pub fn build_explain_sql(db_type: DatabaseType, sql: &str) -> String {
+    build_explain_sql_with_analyze(db_type, sql, false)
 }
 
 /// Execute SQL directly against `dbx-core` (zero Tauri IPC, zero JSON round-trip).
@@ -1019,8 +2100,22 @@ pub async fn execute_explain_sql(
     schema: Option<&str>,
     sql: &str,
 ) -> Result<(String, Arc<QueryResult>), String> {
-    let explain_stmt = build_explain_sql(db_type, sql);
-    let result = execute_sql(state, connection_id, database, schema, &explain_stmt, None, 2000).await?;
+    execute_explain_sql_with_analyze(state, connection_id, db_type, database, schema, sql, false)
+        .await
+}
+
+pub async fn execute_explain_sql_with_analyze(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db_type: DatabaseType,
+    database: &str,
+    schema: Option<&str>,
+    sql: &str,
+    analyze: bool,
+) -> Result<(String, Arc<QueryResult>), String> {
+    let explain_stmt = build_explain_sql_with_analyze(db_type, sql, analyze);
+    let result =
+        execute_sql(state, connection_id, database, schema, &explain_stmt, None, 2000).await?;
     Ok((explain_stmt, result))
 }
 
@@ -1081,6 +2176,33 @@ pub async fn redis_set_string(
         .await
 }
 
+pub async fn redis_set_ttl(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    ttl: i64,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_set_ttl_in_db_core(state, connection_id, db, key_raw, ttl).await
+}
+
+pub async fn redis_rename_key(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    old_key_raw: &str,
+    new_key_raw: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_rename_key_in_db_core(
+        state,
+        connection_id,
+        db,
+        old_key_raw,
+        new_key_raw,
+    )
+    .await
+}
+
 pub async fn redis_delete_key(
     state: &Arc<AppState>,
     connection_id: &str,
@@ -1090,13 +2212,155 @@ pub async fn redis_delete_key(
     dbx_core::redis_ops::redis_delete_key_in_db_core(state, connection_id, db, key_raw).await
 }
 
+pub async fn redis_hash_set(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    field: &str,
+    value: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_hash_set_in_db_core(
+        state,
+        connection_id,
+        db,
+        key_raw,
+        field,
+        value,
+        None,
+    )
+    .await
+}
+
+pub async fn redis_hash_del(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    field: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_hash_del_in_db_core(state, connection_id, db, key_raw, field).await
+}
+
+pub async fn redis_list_push(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    value: &str,
+    left: bool,
+) -> Result<(), String> {
+    let side = if left {
+        dbx_core::db::redis_driver::ListPushSide::Left
+    } else {
+        dbx_core::db::redis_driver::ListPushSide::Right
+    };
+    dbx_core::redis_ops::redis_list_push_in_db_core(
+        state,
+        connection_id,
+        db,
+        key_raw,
+        value,
+        None,
+        side,
+    )
+    .await
+}
+
+pub async fn redis_list_remove(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    index: i64,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_list_remove_in_db_core(state, connection_id, db, key_raw, index)
+        .await
+}
+
+pub async fn redis_set_add(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    member: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_set_add_in_db_core(
+        state,
+        connection_id,
+        db,
+        key_raw,
+        member,
+        None,
+    )
+    .await
+}
+
+pub async fn redis_set_remove(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    member: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_set_remove_in_db_core(state, connection_id, db, key_raw, member)
+        .await
+}
+
+pub async fn redis_zadd(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    score: f64,
+    member: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_zadd_in_db_core(
+        state,
+        connection_id,
+        db,
+        key_raw,
+        member,
+        score,
+        None,
+    )
+    .await
+}
+
+pub async fn redis_zrem(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    key_raw: &str,
+    member: &str,
+) -> Result<(), String> {
+    dbx_core::redis_ops::redis_zrem_in_db_core(state, connection_id, db, key_raw, member).await
+}
+
 pub async fn redis_execute_command(
     state: &Arc<AppState>,
     connection_id: &str,
     db: u32,
     command: &str,
 ) -> Result<RedisCommandResult, String> {
-    dbx_core::redis_ops::redis_execute_command_core(state, connection_id, db, command, false).await
+    redis_execute_command_checked(state, connection_id, db, command, true).await
+}
+
+pub async fn redis_execute_command_checked(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    db: u32,
+    command: &str,
+    block_dangerous: bool,
+) -> Result<RedisCommandResult, String> {
+    dbx_core::redis_ops::redis_execute_command_core(
+        state,
+        connection_id,
+        db,
+        command,
+        block_dangerous,
+    )
+    .await
 }
 
 // ───────────────────── MongoDB In-Process Operations ─────────────────────
@@ -1110,6 +2374,7 @@ pub async fn mongo_list_collections(
     dbx_core::mongo_ops::mongo_list_collections_core(state, connection_id, database).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn mongo_find_documents(
     state: &Arc<AppState>,
     connection_id: &str,
@@ -1152,6 +2417,26 @@ pub async fn mongo_insert_document(
     .await
 }
 
+pub async fn mongo_replace_document(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
+    id: &str,
+    doc_json: &str,
+) -> Result<u64, String> {
+    dbx_core::mongo_ops::mongo_replace_document_core(
+        state,
+        connection_id,
+        database,
+        collection,
+        id,
+        doc_json,
+        None,
+    )
+    .await
+}
+
 pub async fn mongo_delete_document(
     state: &Arc<AppState>,
     connection_id: &str,
@@ -1168,6 +2453,100 @@ pub async fn mongo_delete_document(
         None,
     )
     .await
+}
+
+pub async fn mongo_list_indexes(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
+) -> Result<Vec<MongoIndexSpec>, String> {
+    dbx_core::mongo_ops::mongo_list_index_specs_core(state, connection_id, database, collection)
+        .await
+}
+
+pub async fn mongo_create_index(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
+    keys_json: &str,
+    options_json: Option<&str>,
+) -> Result<String, String> {
+    dbx_core::mongo_ops::mongo_create_index_core(
+        state,
+        connection_id,
+        database,
+        collection,
+        keys_json,
+        options_json,
+    )
+    .await
+}
+
+pub async fn mongo_drop_index(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
+    index_name: &str,
+) -> Result<(), String> {
+    dbx_core::mongo_ops::mongo_drop_indexes_core(
+        state,
+        connection_id,
+        database,
+        collection,
+        Some(index_name),
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
+// ───────────────────── Elasticsearch In-Process Operations ─────────────────────
+
+pub async fn es_list_indices(
+    state: &Arc<AppState>,
+    connection_id: &str,
+) -> Result<Vec<CollectionInfo>, String> {
+    dbx_core::document_ops::list_collections_core(state, connection_id, "").await
+}
+
+pub async fn es_find_documents(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    index: &str,
+    skip: u64,
+    limit: i64,
+    filter: Option<&str>,
+    sort: Option<&str>,
+) -> Result<MongoDocumentResult, String> {
+    let res = dbx_core::document_ops::find_documents_core(
+        state,
+        connection_id,
+        "",
+        index,
+        skip,
+        limit,
+        filter,
+        None,
+        sort,
+        None,
+        None,
+        false,
+    )
+    .await?;
+    Ok(res)
+}
+
+pub async fn es_get_index_metadata(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    index: &str,
+    kind: ElasticsearchIndexMetadataKind,
+) -> Result<serde_json::Value, String> {
+    dbx_core::document_ops::elasticsearch_get_index_metadata_core(state, connection_id, index, kind)
+        .await
 }
 
 // ───────────────────── History & Saved SQL ─────────────────────
@@ -1212,6 +2591,14 @@ pub fn record_query_history(
 pub fn load_recent_history(data_dir: &Path, limit: usize) -> Vec<HistoryEntry> {
     let path = data_dir.join("history.jsonl");
     load_history_entries(&path, limit, 0).unwrap_or_default()
+}
+
+pub fn clear_query_history(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("history.jsonl");
+    if path.exists() {
+        std::fs::write(&path, "").map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn load_saved_sql_files(data_dir: &Path) -> Vec<SavedSqlFile> {
@@ -1265,6 +2652,26 @@ pub fn save_sql_snippet(
     Ok(library.files)
 }
 
+pub fn rename_saved_sql_snippet(
+    data_dir: &Path,
+    id: &str,
+    new_name: &str,
+) -> Result<Vec<SavedSqlFile>, String> {
+    let path = data_dir.join("saved_sql_gpui.json");
+    let mut library: SavedSqlLibrary = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if let Some(file) = library.files.iter_mut().find(|f| f.id == id) {
+        file.name = new_name.trim().to_string();
+        file.updated_at = chrono::Utc::now().to_rfc3339();
+    }
+    let json = serde_json::to_string_pretty(&library)
+        .map_err(|e| format!("Failed to serialize saved SQL: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed to write saved SQL: {e}"))?;
+    Ok(library.files)
+}
+
 pub fn delete_saved_sql_snippet(data_dir: &Path, id: &str) -> Result<Vec<SavedSqlFile>, String> {
     let path = data_dir.join("saved_sql_gpui.json");
     let mut library: SavedSqlLibrary = std::fs::read_to_string(&path)
@@ -1282,6 +2689,46 @@ pub fn delete_saved_sql_snippet(data_dir: &Path, id: &str) -> Result<Vec<SavedSq
 mod tests {
     use super::*;
 
+    #[test]
+    fn parses_v1_connection_urls_and_sql_parameters() {
+        let pg = parse_connection_url("postgres://alice:p%40ss@db.local:5433/prod?sslmode=require")
+            .expect("parse pg");
+        assert_eq!(pg.engine_key, "postgres");
+        assert_eq!(pg.host, "db.local");
+        assert_eq!(pg.port, 5433);
+        assert_eq!(pg.username, "alice");
+        assert_eq!(pg.password, "p@ss");
+        assert_eq!(pg.database, "prod");
+        assert!(pg.ssl);
+
+        let params = extract_sql_parameters(
+            "SELECT id::text FROM users WHERE org_id = :org_id AND name = '${user_name}' AND note = ':ignored'",
+        );
+        assert_eq!(params, vec!["org_id".to_string()]);
+
+        let params2 = extract_sql_parameters("SELECT * FROM orders WHERE id = :id AND status = ${st}");
+        assert_eq!(params2, vec!["id".to_string(), "st".to_string()]);
+        let mut map = HashMap::new();
+        map.insert("id".to_string(), "42".to_string());
+        map.insert("st".to_string(), "'paid'".to_string());
+        let sub = substitute_sql_parameters(
+            "SELECT id::int FROM orders WHERE id = :id AND status = ${st}",
+            &map,
+        );
+        assert_eq!(sub, "SELECT id::int FROM orders WHERE id = 42 AND status = 'paid'");
+    }
+
+    #[test]
+    fn assesses_sql_risk_accurately() {
+        let safe = assess_sql_risk("SELECT * FROM users LIMIT 10;", DatabaseType::Postgres);
+        assert!(!safe.is_write);
+        assert!(!safe.is_dangerous);
+
+        let danger = assess_sql_risk("DELETE FROM users;", DatabaseType::Postgres);
+        assert!(danger.is_write);
+        assert!(danger.is_dangerous);
+    }
+
     #[tokio::test]
     async fn phases_2_3_4_and_parity_end_to_end_via_dbx_core_without_ipc() {
         let tmp = std::env::temp_dir().join(format!("dbx-gpui-test-{}", uuid::Uuid::new_v4()));
@@ -1295,10 +2742,12 @@ mod tests {
                 id: Some("pg-ssh-ssl".to_string()),
                 name: "Prod Analytics".to_string(),
                 db_type: DatabaseType::Postgres,
+                driver_profile: None,
                 host: "10.0.1.50".to_string(),
                 port: 5432,
                 username: "analyst".to_string(),
                 password: "secret".to_string(),
+                save_password: true,
                 database: Some("analytics".to_string()),
                 color: Some("#ef4444".to_string()),
                 read_only: true,
@@ -1319,6 +2768,7 @@ mod tests {
                 query_timeout_secs: 45,
                 connection_string: None,
                 init_script: Some("SET statement_timeout = '30s';".to_string()),
+                external_config: None,
             },
             None,
         )
@@ -1357,6 +2807,19 @@ mod tests {
         assert!(table_names.contains(&"users"));
         assert!(table_names.contains(&"products"));
         assert!(table_names.contains(&"orders"));
+
+        let exact_cnt = load_exact_row_count(
+            &state,
+            &config.id,
+            DatabaseType::Sqlite,
+            &snapshot.active_database,
+            snapshot.active_schema.as_deref(),
+            "users",
+            "",
+        )
+        .await
+        .expect("load_exact_row_count");
+        assert_eq!(exact_cnt, 500);
 
         // 4. EXPLAIN QUERY PLAN execution
         let (explain_sql, explain_res) = execute_explain_sql(

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     SharedString, Window, div, prelude::*, px,
@@ -12,18 +14,22 @@ pub enum TextFieldEvent {
     Cancel,
 }
 
-/// Reusable single-line GPUI text input used across Connection Editor, Quick Open,
-/// Sidebar Filter, DataGrid Filter, and Inline Cell Editing.
+const MAX_FIELD_UNDO: usize = 64;
+
+/// Reusable single-line GPUI text input with range selection, word navigation,
+/// undo/redo, clipboard operations on selection, and double/triple-click selection.
 pub struct TextFieldView {
     id: SharedString,
     theme: DbxTheme,
     focus_handle: FocusHandle,
     value: String,
     placeholder: SharedString,
+    anchor: usize,
     cursor: usize,
-    select_all: bool,
     masked: bool,
     monospace: bool,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
 }
 
 impl EventEmitter<TextFieldEvent> for TextFieldView {}
@@ -47,16 +53,19 @@ impl TextFieldView {
             focus_handle: cx.focus_handle(),
             value: String::new(),
             placeholder: placeholder.into(),
+            anchor: 0,
             cursor: 0,
-            select_all: false,
             masked: false,
             monospace: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = value.into();
         self.cursor = self.value.len();
+        self.anchor = self.cursor;
         self
     }
 
@@ -82,12 +91,44 @@ impl TextFieldView {
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         self.value = value.into();
         self.cursor = self.value.len();
-        self.select_all = false;
+        self.anchor = self.cursor;
+        cx.notify();
+    }
+
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.cursor = self.value.len();
         cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        let a = self.anchor.min(self.value.len());
+        let b = self.cursor.min(self.value.len());
+        if a <= b { a..b } else { b..a }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        let r = self.selected_range();
+        r.start != r.end
+    }
+
+    fn push_undo(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(s, _)| s == &self.value)
+        {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_FIELD_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.value.clone(), self.cursor));
+        self.redo_stack.clear();
     }
 
     fn prev_char_boundary(&self, pos: usize) -> usize {
@@ -112,30 +153,93 @@ impl TextFieldView {
         p
     }
 
+    fn prev_word_boundary(&self, pos: usize) -> usize {
+        let mut p = self.prev_char_boundary(pos);
+        while p > 0 {
+            let ch = self.value[p..].chars().next().unwrap_or(' ');
+            if ch.is_alphanumeric() || ch == '_' {
+                break;
+            }
+            p = self.prev_char_boundary(p);
+        }
+        while p > 0 {
+            let prev = self.prev_char_boundary(p);
+            let ch = self.value[prev..].chars().next().unwrap_or(' ');
+            if !(ch.is_alphanumeric() || ch == '_') {
+                break;
+            }
+            p = prev;
+        }
+        p
+    }
+
+    fn next_word_boundary(&self, pos: usize) -> usize {
+        let len = self.value.len();
+        let mut p = pos;
+        while p < len {
+            let ch = self.value[p..].chars().next().unwrap_or(' ');
+            if ch.is_alphanumeric() || ch == '_' {
+                break;
+            }
+            p = self.next_char_boundary(p);
+        }
+        while p < len {
+            let ch = self.value[p..].chars().next().unwrap_or(' ');
+            if !(ch.is_alphanumeric() || ch == '_') {
+                break;
+            }
+            p = self.next_char_boundary(p);
+        }
+        p
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let range = self.selected_range();
+        if range.start == range.end {
+            return false;
+        }
+        self.value.drain(range.clone());
+        self.cursor = range.start;
+        self.anchor = range.start;
+        true
+    }
+
     fn insert_str(&mut self, s: &str) {
         let single_line = s.replace(['\r', '\n'], " ");
-        if self.select_all {
-            self.value.clear();
-            self.cursor = 0;
-            self.select_all = false;
-        }
+        self.push_undo();
+        self.delete_selection();
         self.value.insert_str(self.cursor, &single_line);
         self.cursor += single_line.len();
+        self.anchor = self.cursor;
+    }
+
+    fn move_cursor(&mut self, next_pos: usize, keep_anchor: bool) {
+        self.cursor = next_pos.min(self.value.len());
+        if !keep_anchor {
+            self.anchor = self.cursor;
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let cmd = ks.modifiers.platform || ks.modifiers.control;
+        let alt = ks.modifiers.alt;
+        let shift = ks.modifiers.shift;
 
         if cmd && ks.key.eq_ignore_ascii_case("a") {
-            self.select_all = !self.value.is_empty();
+            self.anchor = 0;
             self.cursor = self.value.len();
             cx.notify();
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("c") {
             if !self.masked {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
+                let text = if self.has_selection() {
+                    self.value[self.selected_range()].to_string()
+                } else {
+                    self.value.clone()
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             return;
         }
@@ -150,16 +254,57 @@ impl TextFieldView {
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("x") {
-            if self.select_all {
+            if self.has_selection() {
                 if !self.masked {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
+                    let text = self.value[self.selected_range()].to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
-                self.value.clear();
-                self.cursor = 0;
-                self.select_all = false;
+                self.push_undo();
+                self.delete_selection();
                 cx.emit(TextFieldEvent::Changed(self.value.clone()));
                 cx.notify();
             }
+            return;
+        }
+        if cmd && ks.key.eq_ignore_ascii_case("z") {
+            if shift {
+                if let Some((next_val, next_cur)) = self.redo_stack.pop() {
+                    self.undo_stack.push((self.value.clone(), self.cursor));
+                    self.value = next_val;
+                    self.cursor = next_cur.min(self.value.len());
+                    self.anchor = self.cursor;
+                    cx.emit(TextFieldEvent::Changed(self.value.clone()));
+                    cx.notify();
+                }
+            } else if let Some((prev_val, prev_cur)) = self.undo_stack.pop() {
+                self.redo_stack.push((self.value.clone(), self.cursor));
+                self.value = prev_val;
+                self.cursor = prev_cur.min(self.value.len());
+                self.anchor = self.cursor;
+                cx.emit(TextFieldEvent::Changed(self.value.clone()));
+                cx.notify();
+            }
+            return;
+        }
+        if cmd && ks.key == "left" {
+            self.move_cursor(0, shift);
+            cx.notify();
+            return;
+        }
+        if cmd && ks.key == "right" {
+            self.move_cursor(self.value.len(), shift);
+            cx.notify();
+            return;
+        }
+        if cmd && ks.key == "backspace" {
+            self.push_undo();
+            if !self.delete_selection() && self.cursor > 0 {
+                self.value.drain(0..self.cursor);
+                self.cursor = 0;
+                self.anchor = 0;
+            }
+            cx.emit(TextFieldEvent::Changed(self.value.clone()));
+            cx.notify();
             return;
         }
         if cmd {
@@ -174,48 +319,61 @@ impl TextFieldView {
                 cx.emit(TextFieldEvent::Cancel);
             }
             "backspace" => {
-                if self.select_all {
-                    self.value.clear();
-                    self.cursor = 0;
-                    self.select_all = false;
-                } else if self.cursor > 0 {
-                    let prev = self.prev_char_boundary(self.cursor);
+                self.push_undo();
+                if !self.delete_selection() && self.cursor > 0 {
+                    let prev = if alt {
+                        self.prev_word_boundary(self.cursor)
+                    } else {
+                        self.prev_char_boundary(self.cursor)
+                    };
                     self.value.drain(prev..self.cursor);
                     self.cursor = prev;
+                    self.anchor = prev;
                 }
                 cx.emit(TextFieldEvent::Changed(self.value.clone()));
                 cx.notify();
             }
             "delete" => {
-                if self.select_all {
-                    self.value.clear();
-                    self.cursor = 0;
-                    self.select_all = false;
-                } else if self.cursor < self.value.len() {
-                    let next = self.next_char_boundary(self.cursor);
+                self.push_undo();
+                if !self.delete_selection() && self.cursor < self.value.len() {
+                    let next = if alt {
+                        self.next_word_boundary(self.cursor)
+                    } else {
+                        self.next_char_boundary(self.cursor)
+                    };
                     self.value.drain(self.cursor..next);
                 }
                 cx.emit(TextFieldEvent::Changed(self.value.clone()));
                 cx.notify();
             }
             "left" => {
-                self.select_all = false;
-                self.cursor = self.prev_char_boundary(self.cursor);
+                let target = if !shift && self.has_selection() {
+                    self.selected_range().start
+                } else if alt {
+                    self.prev_word_boundary(self.cursor)
+                } else {
+                    self.prev_char_boundary(self.cursor)
+                };
+                self.move_cursor(target, shift);
                 cx.notify();
             }
             "right" => {
-                self.select_all = false;
-                self.cursor = self.next_char_boundary(self.cursor);
+                let target = if !shift && self.has_selection() {
+                    self.selected_range().end
+                } else if alt {
+                    self.next_word_boundary(self.cursor)
+                } else {
+                    self.next_char_boundary(self.cursor)
+                };
+                self.move_cursor(target, shift);
                 cx.notify();
             }
             "home" => {
-                self.select_all = false;
-                self.cursor = 0;
+                self.move_cursor(0, shift);
                 cx.notify();
             }
             "end" => {
-                self.select_all = false;
-                self.cursor = self.value.len();
+                self.move_cursor(self.value.len(), shift);
                 cx.notify();
             }
             _ => {
@@ -241,12 +399,19 @@ impl Render for TextFieldView {
             self.value.clone()
         };
 
-        let display_cursor = if self.masked {
-            let chars_before = self.value[..self.cursor].chars().count();
-            chars_before * '•'.len_utf8()
-        } else {
-            self.cursor
+        let map_pos = |byte_pos: usize| -> usize {
+            let clamped = byte_pos.min(self.value.len());
+            if self.masked {
+                self.value[..clamped].chars().count() * '•'.len_utf8()
+            } else {
+                clamped
+            }
         };
+
+        let sel = self.selected_range();
+        let d_start = map_pos(sel.start);
+        let d_end = map_pos(sel.end);
+        let d_cursor = map_pos(self.cursor);
 
         let content = if display_text.is_empty() && !is_focused {
             div()
@@ -255,32 +420,51 @@ impl Render for TextFieldView {
                 .child(self.placeholder.clone())
                 .into_any_element()
         } else if is_focused {
-            let before = display_text[..display_cursor].to_string();
-            let after = display_text[display_cursor..].to_string();
-            h_flex()
-                .flex_1()
-                .overflow_hidden()
-                .when(self.select_all && !display_text.is_empty(), |el| {
-                    el.bg(theme.bg_selected)
-                })
-                .child(div().text_xs().text_color(theme.text_primary).child(before))
-                .child(div().w(px(1.5)).h(px(14.0)).bg(theme.border_focus))
-                .child(div().text_xs().text_color(theme.text_primary).child(after))
-                .when(display_text.is_empty(), |el| {
-                    el.child(
+            if d_start < d_end {
+                let before = display_text[..d_start].to_string();
+                let selected = display_text[d_start..d_end].to_string();
+                let after = display_text[d_end..].to_string();
+                h_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(div().text_xs().text_color(theme.text_primary).child(before))
+                    .child(
                         div()
-                            .ml(px(2.0))
                             .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(self.placeholder.clone()),
+                            .bg(theme.bg_selected)
+                            .text_color(theme.text_primary)
+                            .child(selected),
                     )
-                })
-                .into_any_element()
+                    .child(div().text_xs().text_color(theme.text_primary).child(after))
+                    .into_any_element()
+            } else {
+                let before = display_text[..d_cursor].to_string();
+                let after = display_text[d_cursor..].to_string();
+                h_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(div().text_xs().text_color(theme.text_primary).child(before))
+                    .child(div().w(px(1.5)).h(px(14.0)).bg(theme.border_focus))
+                    .child(div().text_xs().text_color(theme.text_primary).child(after))
+                    .when(display_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .ml(px(2.0))
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(self.placeholder.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
         } else {
             div()
                 .text_xs()
                 .text_color(theme.text_primary)
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .child(display_text)
                 .into_any_element()
         };
@@ -291,16 +475,26 @@ impl Render for TextFieldView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.select_all = false;
+                    if ev.click_count >= 3 {
+                        this.anchor = 0;
+                        this.cursor = this.value.len();
+                    } else if ev.click_count == 2 {
+                        let start = this.prev_word_boundary(this.cursor);
+                        let end = this.next_word_boundary(this.cursor);
+                        this.anchor = start;
+                        this.cursor = end;
+                    } else {
+                        this.anchor = this.cursor;
+                    }
                     cx.notify();
                 }),
             )
             .h(px(28.0))
             .w_full()
             .px(px(8.0))
-            .rounded(px(5.0))
+            .rounded(theme.r_sm())
             .bg(theme.bg_editor)
             .border_1()
             .border_color(if is_focused {
