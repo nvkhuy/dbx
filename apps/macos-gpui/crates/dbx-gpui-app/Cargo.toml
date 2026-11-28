@@ -1,0 +1,34 @@
+[package]
+name = "dbx-gpui-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sqlite-bundled", "os-keyring"]
+sqlite-bundled = ["dbx-core/sqlite-bundled"]
+sqlite-multiple-ciphers = ["dbx-core/sqlite-multiple-ciphers"]
+os-keyring = ["dbx-core/os-keyring"]
+duckdb-sidecar = ["dbx-core/duckdb-sidecar", "dbx-data/duckdb-sidecar"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dbx-core.workspace = true
+dbx-data.workspace = true
+dbx-drivers.workspace = true
+dbx-gpui-grid.workspace = true
+dbx-gpui-ui.workspace = true
+dbx-sql.workspace = true
+dbx-types.workspace = true
+dirs = "6"
+gpui.workspace = true
+gpui_platform = { workspace = true, features = ["font-kit"] }
+gpui_tokio.workspace = true
+log.workspace = true
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-util = "0.7"
+uuid = { workspace = true, features = ["v4"] }

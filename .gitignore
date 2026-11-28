@@ -6,10 +6,11 @@ node_modules/
 .npmrc
 
 # =========================
-# Rust & Tauri Build Output
+# Rust & Tauri / GPUI Build Output
 # =========================
 /target/
 **/target/
+apps/macos-gpui/target/
 vendor/wry/Cargo.lock
 src-tauri/gen/schemas/
 src-tauri/*.dylib
@@ -57,6 +58,9 @@ renovate.json
 dbx-devtest-connections.json
 /.dbx-dev/
 .dbx-web/
+gpui_prefs.json
+connection_groups.json
+saved_sql_gpui.json
 *.pem
 *.key
 *.p12
