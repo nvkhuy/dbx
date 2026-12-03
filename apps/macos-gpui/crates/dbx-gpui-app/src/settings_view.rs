@@ -765,14 +765,48 @@ impl SettingsView {
             }
             SettingsSection::Navigation => {
                 col = col
-                    .child(self.toggle_row(
-                        "set-dbl-open",
-                        "Double-Click Sidebar Table Opens Data",
-                        "Open table data preview immediately on double-click.",
-                        self.prefs.double_click_opens_table,
-                        |s, _| s.prefs.double_click_opens_table = !s.prefs.double_click_opens_table,
-                        cx,
-                    ))
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Sidebar Activation:"),
+                            )
+                            .children(
+                                [("single", "Single Click (V1 Default)"), ("double", "Double Click")]
+                                    .into_iter()
+                                    .map(|(k, lbl)| {
+                                        let active = self.prefs.sidebar_activation == k;
+                                        div()
+                                            .id(SharedString::from(format!("set-act-{k}")))
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(theme.r_sm())
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                theme.accent
+                                            } else {
+                                                theme.bg_elevated
+                                            })
+                                            .text_color(if active {
+                                                rgb(0xffffff)
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.prefs.sidebar_activation = k.to_string();
+                                                this.prefs.double_click_opens_table = k == "double";
+                                                this.apply_and_persist(false, cx);
+                                            }))
+                                            .child(lbl)
+                                    }),
+                            ),
+                    )
                     .child(self.toggle_row(
                         "set-hover-sidebar",
                         "Hover-to-Reveal Collapsed Sidebar",

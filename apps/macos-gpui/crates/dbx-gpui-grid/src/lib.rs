@@ -11,8 +11,9 @@ use dbx_gpui_ui::{
 use dbx_types::types::QueryResult;
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Pixels, Point, SharedString, StyledText, Subscription, UniformListScrollHandle,
-    Window, div, prelude::*, px, uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
+    SharedString, StyledText, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 
 pub use export::{
@@ -20,12 +21,14 @@ pub use export::{
     format_pending_sql_literal, quote_ident_for_dialect, sql_type_cast_suffix,
 };
 
-const ROW_NUM_COL_WIDTH: f32 = 52.0;
-const DEFAULT_COL_WIDTH: f32 = 164.0;
-const MIN_COL_WIDTH: f32 = 72.0;
+const ROW_NUM_COL_WIDTH: f32 = 44.0;
+const ROW_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 36.0;
+const DEFAULT_COL_WIDTH: f32 = 160.0;
+const MIN_COL_WIDTH: f32 = 64.0;
 const MAX_COL_WIDTH: f32 = 640.0;
-const HORIZONTAL_WINDOW_COLS: usize = 12;
 const MAX_GRID_UNDO: usize = 64;
+const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500, 1000];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SortDirection {
@@ -60,6 +63,7 @@ pub struct EditableTableContext {
 pub enum DataGridEvent {
     CommitDml(Vec<String>),
     Refresh,
+    CancelQuery,
     ApplyServerQuery {
         where_clause: String,
         order_by: String,
@@ -115,14 +119,20 @@ pub struct DataGridView {
     col_widths: Vec<f32>,
     hidden_cols: HashSet<usize>,
     frozen_cols: usize,
-    horizontal_col_offset: usize,
+    horizontal_scroll_px: f32,
+    last_scroll_viewport_w: f32,
+    resizing_col: Option<(usize, f32, f32)>,
+    dragging_h_scrollbar: Option<(f32, f32, f32)>,
     scroll_handle: UniformListScrollHandle,
     colorize_types: bool,
     transpose_mode: bool,
     transpose_row_idx: usize,
     show_detail_drawer: bool,
     show_column_layout: bool,
+    show_goto_column: bool,
     show_export_menu: bool,
+    show_page_size_menu: bool,
+    show_quick_filter: bool,
     copy_format: GridCopyFormat,
 
     // Local filter & sort over row indices
@@ -168,6 +178,7 @@ impl DataGridView {
     pub fn new(theme: DbxTheme, cx: &mut Context<Self>) -> Self {
         let filter_input = cx.new(|cx| {
             TextFieldView::new("grid-filter-input", "Quick filter rows...", theme, cx)
+                .with_height(24.0)
         });
         let _filter_sub = cx.subscribe(&filter_input, |this, _input, ev: &TextFieldEvent, cx| {
             if let TextFieldEvent::Changed(text) = ev {
@@ -178,8 +189,9 @@ impl DataGridView {
         });
 
         let where_input = cx.new(|cx| {
-            TextFieldView::new("grid-server-where", "SQL WHERE (Enter to query)...", theme, cx)
+            TextFieldView::new("grid-server-where", "WHERE", theme, cx)
                 .with_monospace(true)
+                .with_height(24.0)
         });
         let _where_sub = cx.subscribe(&where_input, |this, _in, ev: &TextFieldEvent, cx| {
             if let TextFieldEvent::Submit(_) = ev {
@@ -189,8 +201,9 @@ impl DataGridView {
         });
 
         let order_by_input = cx.new(|cx| {
-            TextFieldView::new("grid-server-order", "ORDER BY...", theme, cx)
+            TextFieldView::new("grid-server-order", "ORDER BY", theme, cx)
                 .with_monospace(true)
+                .with_height(24.0)
         });
         let _order_by_sub = cx.subscribe(&order_by_input, |this, _in, ev: &TextFieldEvent, cx| {
             if let TextFieldEvent::Submit(_) = ev {
@@ -236,15 +249,21 @@ impl DataGridView {
             _order_by_sub,
             col_widths: Vec::new(),
             hidden_cols: HashSet::new(),
-            frozen_cols: 1,
-            horizontal_col_offset: 0,
+            frozen_cols: 0,
+            horizontal_scroll_px: 0.0,
+            last_scroll_viewport_w: 800.0,
+            resizing_col: None,
+            dragging_h_scrollbar: None,
             scroll_handle: UniformListScrollHandle::new(),
             colorize_types: true,
             transpose_mode: false,
             transpose_row_idx: 0,
             show_detail_drawer: false,
             show_column_layout: false,
+            show_goto_column: false,
             show_export_menu: false,
+            show_page_size_menu: false,
+            show_quick_filter: false,
             copy_format: GridCopyFormat::Csv,
             filter_input,
             _filter_sub,
@@ -289,6 +308,68 @@ impl DataGridView {
         cx.notify();
     }
 
+    pub fn toggle_column_layout(&mut self, cx: &mut Context<Self>) {
+        self.show_column_layout = !self.show_column_layout;
+        self.show_goto_column = false;
+        self.show_export_menu = false;
+        self.show_page_size_menu = false;
+        cx.notify();
+    }
+
+    pub fn is_column_layout_open(&self) -> bool {
+        self.show_column_layout
+    }
+
+    pub fn toggle_goto_column(&mut self, cx: &mut Context<Self>) {
+        self.show_goto_column = !self.show_goto_column;
+        self.show_column_layout = false;
+        self.show_export_menu = false;
+        self.show_page_size_menu = false;
+        cx.notify();
+    }
+
+    pub fn is_goto_column_open(&self) -> bool {
+        self.show_goto_column
+    }
+
+    pub fn jump_to_column(&mut self, col_idx: usize, cx: &mut Context<Self>) {
+        let Some(res) = &self.result else {
+            return;
+        };
+        if col_idx >= res.columns.len() {
+            return;
+        }
+        self.hidden_cols.remove(&col_idx);
+        let total_cols = res.columns.len();
+        self.ensure_col_visible(col_idx, total_cols);
+        if let Some(&first_row) = self.visible_row_indices.first() {
+            self.select_single_cell(GridRowKey::Existing(first_row), col_idx);
+        }
+        self.show_goto_column = false;
+        cx.notify();
+    }
+
+    pub fn toggle_detail_drawer(&mut self, cx: &mut Context<Self>) {
+        self.show_detail_drawer = !self.show_detail_drawer;
+        cx.notify();
+    }
+
+    pub fn is_detail_drawer_open(&self) -> bool {
+        self.show_detail_drawer
+    }
+
+    pub fn toggle_quick_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_quick_filter = !self.show_quick_filter;
+        if self.show_quick_filter {
+            self.filter_input.update(cx, |f, cx| f.focus(window, cx));
+        } else {
+            self.filter_text.clear();
+            self.filter_input.update(cx, |f, cx| f.set_value("", cx));
+            self.recompute_visible_rows();
+        }
+        cx.notify();
+    }
+
     pub fn set_theme(&mut self, theme: DbxTheme, cx: &mut Context<Self>) {
         self.theme = theme;
         self.filter_input.update(cx, |f, cx| f.set_theme(theme, cx));
@@ -326,9 +407,10 @@ impl DataGridView {
         self.show_dml_preview = false;
         self.committing = false;
         self.sort_col = None;
-        self.horizontal_col_offset = 0;
+        self.horizontal_scroll_px = 0.0;
         self.transpose_row_idx = 0;
         self.context_menu = None;
+        self.show_page_size_menu = false;
         self.edit_context = edit_context;
         self.col_widths = result
             .columns
@@ -352,9 +434,13 @@ impl DataGridView {
                     }
                 }
                 if col_type.contains("json") || name.eq_ignore_ascii_case("payload") {
-                    260.0
+                    240.0
+                } else if col_type.contains("uuid") {
+                    236.0
+                } else if col_type.contains("int") || col_type.contains("serial") || name.eq_ignore_ascii_case("id") {
+                    (max_chars as f32 * 7.2 + 28.0).clamp(64.0, 140.0)
                 } else {
-                    (max_chars as f32 * 7.6 + 34.0).clamp(84.0, 290.0)
+                    (max_chars as f32 * 7.0 + 28.0).clamp(76.0, 224.0)
                 }
             })
             .collect();
@@ -1001,7 +1087,7 @@ impl DataGridView {
             }
             (GridContextTarget::Header(col_idx), "col-freeze-to") => {
                 self.frozen_cols = (col_idx + 1).min(4);
-                self.horizontal_col_offset = 0;
+                self.horizontal_scroll_px = 0.0;
             }
             (GridContextTarget::Header(col_idx), "col-hide") => {
                 self.hidden_cols.insert(col_idx);
@@ -1136,6 +1222,22 @@ impl DataGridView {
         let cmd = ks.modifiers.platform || ks.modifiers.control;
         let shift = ks.modifiers.shift;
 
+        if ks.key == "escape" {
+            if self.context_menu.is_some()
+                || self.show_column_layout
+                || self.show_goto_column
+                || self.show_page_size_menu
+                || self.show_export_menu
+            {
+                self.context_menu = None;
+                self.show_column_layout = false;
+                self.show_goto_column = false;
+                self.show_page_size_menu = false;
+                self.show_export_menu = false;
+                cx.notify();
+                return;
+            }
+        }
         if cmd && ks.key.eq_ignore_ascii_case("z") {
             if shift {
                 self.redo_staged(cx);
@@ -1161,7 +1263,9 @@ impl DataGridView {
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("f") {
+            self.show_quick_filter = true;
             self.filter_input.update(cx, |f, cx| f.focus(window, cx));
+            cx.notify();
             return;
         }
         if cmd && ks.key.eq_ignore_ascii_case("s") {
@@ -1276,10 +1380,7 @@ impl DataGridView {
                 let next_c = (cur_col + 1).min(total_cols.saturating_sub(1));
                 if let Some(rk) = key_for_visual(cur_row) {
                     self.select_cell_with_modifiers(rk, next_c, shift, false);
-                    if next_c >= self.frozen_cols + self.horizontal_col_offset + HORIZONTAL_WINDOW_COLS {
-                        self.horizontal_col_offset =
-                            next_c.saturating_sub(self.frozen_cols + HORIZONTAL_WINDOW_COLS - 1);
-                    }
+                    self.ensure_col_visible(next_c, total_cols);
                     cx.notify();
                 }
             }
@@ -1287,9 +1388,7 @@ impl DataGridView {
                 let prev_c = cur_col.saturating_sub(1);
                 if let Some(rk) = key_for_visual(cur_row) {
                     self.select_cell_with_modifiers(rk, prev_c, shift, false);
-                    if prev_c >= self.frozen_cols && prev_c < self.frozen_cols + self.horizontal_col_offset {
-                        self.horizontal_col_offset = prev_c.saturating_sub(self.frozen_cols);
-                    }
+                    self.ensure_col_visible(prev_c, total_cols);
                     cx.notify();
                 }
             }
@@ -1314,7 +1413,7 @@ impl DataGridView {
             "home" => {
                 if let Some(rk) = key_for_visual(cur_row) {
                     self.select_cell_with_modifiers(rk, 0, shift, false);
-                    self.horizontal_col_offset = 0;
+                    self.horizontal_scroll_px = 0.0;
                     cx.notify();
                 }
             }
@@ -1322,6 +1421,7 @@ impl DataGridView {
                 let last_c = total_cols.saturating_sub(1);
                 if let Some(rk) = key_for_visual(cur_row) {
                     self.select_cell_with_modifiers(rk, last_c, shift, false);
+                    self.ensure_col_visible(last_c, total_cols);
                     cx.notify();
                 }
             }
@@ -1594,19 +1694,40 @@ impl DataGridView {
         )));
     }
 
-    fn visible_column_indices(&self, total_cols: usize) -> Vec<(usize, bool)> {
+    fn split_column_indices(&self, total_cols: usize) -> (Vec<usize>, Vec<usize>) {
         let active = self.active_col_indices(total_cols);
-        let frozen = self.frozen_cols.min(active.len());
-        let mut cols = Vec::new();
-        for &c in active.iter().take(frozen) {
-            cols.push((c, true));
+        let frozen_count = self.frozen_cols.min(active.len());
+        let frozen = active[..frozen_count].to_vec();
+        let scrollable = active[frozen_count..].to_vec();
+        (frozen, scrollable)
+    }
+
+    pub fn jump_to_column_by_name(&mut self, col_name: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self
+            .result
+            .as_ref()
+            .and_then(|r| r.columns.iter().position(|c| c.eq_ignore_ascii_case(col_name)))
+        {
+            self.jump_to_column(idx, cx);
         }
-        let scrollable_start = (frozen + self.horizontal_col_offset).min(active.len());
-        let scrollable_end = (scrollable_start + HORIZONTAL_WINDOW_COLS).min(active.len());
-        for &c in &active[scrollable_start..scrollable_end] {
-            cols.push((c, false));
+    }
+
+    fn ensure_col_visible(&mut self, col_idx: usize, total_cols: usize) {
+        let (_frozen, scrollable) = self.split_column_indices(total_cols);
+        let mut x = 0.0f32;
+        for &c in &scrollable {
+            let w = self.col_widths.get(c).copied().unwrap_or(DEFAULT_COL_WIDTH);
+            if c == col_idx {
+                let vw = self.last_scroll_viewport_w.max(240.0);
+                if x < self.horizontal_scroll_px {
+                    self.horizontal_scroll_px = x;
+                } else if x + w > self.horizontal_scroll_px + vw {
+                    self.horizontal_scroll_px = (x + w - vw).max(0.0);
+                }
+                break;
+            }
+            x += w;
         }
-        cols
     }
 }
 
@@ -1658,12 +1779,39 @@ impl Render for DataGridView {
                 .size_full()
                 .items_center()
                 .justify_center()
+                .gap(px(12.0))
                 .bg(theme.bg_surface)
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text_secondary)
-                        .child("Running query on dbx-core..."),
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(icon(DbxIcon::Refresh, 14.0, theme.text_muted))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child("Loading..."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("grid-stop-query")
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .gap(px(6.0))
+                        .rounded(theme.r_sm())
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.danger)
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.danger)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.danger_bg))
+                        .on_click(cx.listener(|_this, _ev, _w, cx| {
+                            cx.emit(DataGridEvent::CancelQuery);
+                        }))
+                        .child(div().size(px(8.0)).rounded(px(2.0)).bg(theme.danger))
+                        .child("Stop Query"),
                 )
                 .into_any_element();
         }
@@ -1722,34 +1870,52 @@ impl Render for DataGridView {
 
         let total_cols = result.columns.len();
         let active_col_count = self.active_col_indices(total_cols).len();
-        let visible_cols = self.visible_column_indices(total_cols);
+        let (frozen_col_indices, scroll_col_indices) = self.split_column_indices(total_cols);
         let visible_existing_count = self.visible_row_indices.len();
         let inserted_count = self.inserted_rows.len();
         let total_visual_rows = inserted_count + visible_existing_count;
         let total_row_count = result.rows.len();
         let pending_count = self.total_pending_changes();
-        let max_h_offset = active_col_count.saturating_sub(self.frozen_cols + HORIZONTAL_WINDOW_COLS);
         let is_table_scoped = self
             .edit_context
             .table_name
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty());
 
+        let frozen_total_w: f32 = ROW_NUM_COL_WIDTH
+            + frozen_col_indices
+                .iter()
+                .map(|&c| self.col_widths.get(c).copied().unwrap_or(DEFAULT_COL_WIDTH))
+                .sum::<f32>();
+        let scrollable_total_w: f32 = scroll_col_indices
+            .iter()
+            .map(|&c| self.col_widths.get(c).copied().unwrap_or(DEFAULT_COL_WIDTH))
+            .sum::<f32>();
+        let est_viewport_w = (win_w
+            - 270.0
+            - frozen_total_w
+            - if self.show_detail_drawer { 320.0 } else { 0.0 })
+        .max(240.0);
+        self.last_scroll_viewport_w = est_viewport_w;
+        let max_scroll_x = (scrollable_total_w - est_viewport_w).max(0.0);
+        self.horizontal_scroll_px = self.horizontal_scroll_px.clamp(0.0, max_scroll_x);
+        let scroll_x = self.horizontal_scroll_px;
+
         let ghost_action = |id: &'static str, ic: DbxIcon, label: &'static str, tint: gpui::Rgba, muted: bool| {
             h_flex()
                 .id(id)
-                .h(px(26.0))
-                .px(px(7.0))
+                .h(px(24.0))
+                .px(px(6.0))
                 .gap(px(4.0))
                 .rounded(theme.r_sm())
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.bg_hover))
                 .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(if muted {
                     theme.text_muted
                 } else {
-                    theme.text_primary
+                    theme.text_secondary
                 })
                 .whitespace_nowrap()
                 .child(icon(ic, 12.0, if muted { theme.text_muted } else { tint }))
@@ -1762,82 +1928,82 @@ impl Render for DataGridView {
             Some((GridRowKey::Existing(idx), _)) if self.deleted_rows.contains(&idx)
         );
 
-        // 1. Main DataGrid Toolbar
+        // 1. Unified Compact V1 Filter & Action Bar (single crisp 34px row matching DataGridQueryControls + DataGridToolbar)
         let grid_toolbar = h_flex()
-            .h(px(36.0))
-            .px(px(10.0))
-            .gap(px(5.0))
+            .h(px(34.0))
+            .w_full()
+            .px(px(8.0))
+            .gap(px(6.0))
             .bg(theme.bg_surface)
             .border_b_1()
             .border_color(theme.border)
-            .child(
-                h_flex()
-                    .w(px(210.0))
-                    .gap(px(4.0))
-                    .child(icon(DbxIcon::Search, 12.0, theme.text_muted))
-                    .child(div().flex_1().child(self.filter_input.clone())),
-            )
-            .when(max_h_offset > 0 || self.horizontal_col_offset > 0, |el| {
+            .when(is_table_scoped, |el| {
                 el.child(
-                    toolbar_button("grid-col-left", "◀", &theme).on_click(cx.listener(
-                        |this, _ev, _window, cx| {
-                            this.horizontal_col_offset =
-                                this.horizontal_col_offset.saturating_sub(3);
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    toolbar_button("grid-col-right", "▶", &theme).on_click(cx.listener(
-                        move |this, _ev, _window, cx| {
-                            this.horizontal_col_offset =
-                                (this.horizontal_col_offset + 3).min(max_h_offset);
-                            cx.notify();
-                        },
-                    )),
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .gap(px(6.0))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .gap(px(4.0))
+                                .child(icon(DbxIcon::Sliders, 11.0, theme.text_muted))
+                                .child(div().flex_1().min_w(px(0.0)).child(self.where_input.clone())),
+                        )
+                        .child(
+                            h_flex()
+                                .w(px(190.0))
+                                .gap(px(4.0))
+                                .child(icon(DbxIcon::ArrowLeftRight, 11.0, theme.text_muted))
+                                .child(div().flex_1().min_w(px(0.0)).child(self.order_by_input.clone())),
+                        ),
                 )
             })
-            .child(div().flex_1())
-            .child(
-                toolbar_button("grid-transpose-btn", if self.transpose_mode { "Grid" } else { "Transpose" }, &theme)
-                    .when(self.transpose_mode, |el| el.bg(theme.bg_selected))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.transpose_mode = !this.transpose_mode;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                toolbar_button("grid-columns-btn", format!("Cols ({}/{})", active_col_count, total_cols), &theme)
-                    .when(self.show_column_layout, |el| el.bg(theme.bg_selected))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.show_column_layout = !this.show_column_layout;
-                        this.show_export_menu = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                toolbar_button("grid-detail-btn", "Detail", &theme)
-                    .when(self.show_detail_drawer, |el| el.bg(theme.bg_selected))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.show_detail_drawer = !this.show_detail_drawer;
-                        cx.notify();
-                    })),
-            )
-            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
+            .when(!is_table_scoped, |el| {
+                el.child(
+                    h_flex()
+                        .w(px(220.0))
+                        .gap(px(4.0))
+                        .child(icon(DbxIcon::Search, 12.0, theme.text_muted))
+                        .child(div().flex_1().child(self.filter_input.clone())),
+                )
+                .child(div().flex_1())
+                .child(
+                    toolbar_button("grid-columns-btn", format!("Columns ({}/{})", active_col_count, total_cols), &theme)
+                        .when(self.show_column_layout, |el| el.bg(theme.bg_selected))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_column_layout(cx);
+                        })),
+                )
+                .child(
+                    toolbar_button("grid-detail-btn", "Detail", &theme)
+                        .when(self.show_detail_drawer, |el| el.bg(theme.bg_selected))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_detail_drawer(cx);
+                        })),
+                )
+            })
             .child(
                 ghost_action("grid-refresh", DbxIcon::Refresh, "Refresh", theme.text_secondary, false)
-                    .on_click(cx.listener(|_this, _ev, _w, cx| cx.emit(DataGridEvent::Refresh))),
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if is_table_scoped {
+                            this.emit_server_query(cx);
+                        } else {
+                            cx.emit(DataGridEvent::Refresh);
+                        }
+                    })),
             )
             .child(
-                ghost_action("grid-add-row", DbxIcon::Plus, "Add", theme.text_primary, false)
+                ghost_action("grid-add-row", DbxIcon::Plus, "Add Row", theme.text_secondary, false)
                     .on_click(cx.listener(|this, _ev, window, cx| this.add_new_row(window, cx))),
             )
             .child(
                 ghost_action(
                     "grid-delete-row",
                     DbxIcon::Trash,
-                    if selected_is_deleted { "Restore" } else { "Delete" },
-                    theme.danger,
+                    if selected_is_deleted { "Restore" } else { "Delete Row" },
+                    if has_selected_row { theme.danger } else { theme.text_muted },
                     !has_selected_row,
                 )
                 .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -1846,107 +2012,129 @@ impl Render for DataGridView {
                     }
                 })),
             )
+            .when(pending_count > 0 || self.show_dml_preview, |el| {
+                el.child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
+                    .child(
+                        toolbar_button("grid-dml-preview", "SQL", &theme)
+                            .when(self.show_dml_preview, |el| el.bg(theme.bg_selected))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.show_dml_preview = !this.show_dml_preview;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .id("grid-commit-dml")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .gap(px(4.0))
+                            .rounded(theme.r_sm())
+                            .cursor_pointer()
+                            .bg(theme.accent)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(0xffffff))
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if this.committing || this.total_pending_changes() == 0 {
+                                    return;
+                                }
+                                match this.try_generate_dml_statements() {
+                                    Ok(stmts) if !stmts.is_empty() => {
+                                        this.set_committing(true, cx);
+                                        cx.emit(DataGridEvent::CommitDml(stmts));
+                                    }
+                                    Ok(_) => this.set_dml_error("No DML statements generated", cx),
+                                    Err(err) => this.set_dml_error(err, cx),
+                                }
+                            }))
+                            .child(icon(DbxIcon::Save, 11.0, gpui::rgb(0xffffff)))
+                            .child(if self.committing {
+                                "Saving...".to_string()
+                            } else {
+                                format!("Save ({pending_count})")
+                            }),
+                    )
+                    .child(
+                        ghost_action(
+                            "grid-revert-edits",
+                            DbxIcon::Undo,
+                            "Rollback",
+                            theme.text_secondary,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            if this.total_pending_changes() > 0 {
+                                this.clear_staged_edits(cx);
+                            }
+                        })),
+                    )
+            })
+            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
             .child(
-                toolbar_button("grid-dml-preview", "SQL", &theme)
-                    .when(self.show_dml_preview, |el| el.bg(theme.bg_selected))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.show_dml_preview = !this.show_dml_preview;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                h_flex()
-                    .id("grid-commit-dml")
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .gap(px(4.0))
+                div()
+                    .id("grid-transpose-btn")
+                    .px(px(6.0))
+                    .py(px(3.0))
                     .rounded(theme.r_sm())
                     .cursor_pointer()
-                    .bg(if pending_count > 0 { theme.accent } else { theme.bg_elevated })
+                    .when(self.transpose_mode, |el| el.bg(theme.bg_selected))
+                    .hover(move |s| s.bg(theme.bg_hover))
                     .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if pending_count > 0 {
-                        gpui::rgb(0xffffff)
-                    } else {
-                        theme.text_muted
-                    })
-                    .whitespace_nowrap()
+                    .text_color(if self.transpose_mode { theme.accent } else { theme.text_secondary })
                     .on_click(cx.listener(|this, _ev, _w, cx| {
-                        if this.committing || this.total_pending_changes() == 0 {
-                            return;
-                        }
-                        match this.try_generate_dml_statements() {
-                            Ok(stmts) if !stmts.is_empty() => {
-                                this.set_committing(true, cx);
-                                cx.emit(DataGridEvent::CommitDml(stmts));
-                            }
-                            Ok(_) => this.set_dml_error("No DML statements generated", cx),
-                            Err(err) => this.set_dml_error(err, cx),
-                        }
+                        this.transpose_mode = !this.transpose_mode;
+                        cx.notify();
                     }))
-                    .child(icon(
-                        DbxIcon::Save,
-                        12.0,
-                        if pending_count > 0 {
-                            gpui::rgb(0xffffff)
-                        } else {
-                            theme.text_muted
-                        },
-                    ))
-                    .child(if self.committing {
-                        "Saving...".to_string()
-                    } else if pending_count > 0 {
-                        format!("Save ({pending_count})")
-                    } else {
-                        "Save".to_string()
-                    }),
+                    .child(if self.transpose_mode { "Grid" } else { "Transpose" }),
             )
-            .child(
-                ghost_action(
-                    "grid-revert-edits",
-                    DbxIcon::Undo,
-                    "Rollback",
-                    theme.text_secondary,
-                    pending_count == 0,
+            .when(is_table_scoped, |el| {
+                el.child(
+                    div()
+                        .id("grid-toggle-quick-filter")
+                        .p(px(4.0))
+                        .rounded(theme.r_sm())
+                        .cursor_pointer()
+                        .when(self.show_quick_filter, |el| el.bg(theme.bg_selected))
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.toggle_quick_filter(window, cx);
+                        }))
+                        .child(icon(
+                            DbxIcon::Search,
+                            12.0,
+                            if self.show_quick_filter {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            },
+                        )),
                 )
-                .on_click(cx.listener(|this, _ev, _w, cx| {
-                    if this.total_pending_changes() > 0 {
-                        this.clear_staged_edits(cx);
-                    }
-                })),
-            );
+            });
 
-        // 1b. Server-side WHERE / ORDER BY bar (for table-scoped tabs)
-        let server_query_bar = if is_table_scoped {
+        // 1b. Optional collapsible Local Quick Filter bar (⌘F or Search icon on table tabs)
+        let server_query_bar = if is_table_scoped && self.show_quick_filter {
             Some(
                 h_flex()
-                    .h(px(32.0))
+                    .h(px(30.0))
                     .px(px(10.0))
                     .gap(px(8.0))
                     .bg(theme.bg_header)
                     .border_b_1()
                     .border_color(theme.border_subtle)
+                    .child(icon(DbxIcon::Search, 12.0, theme.text_muted))
+                    .child(div().w(px(280.0)).child(self.filter_input.clone()))
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.info)
-                            .child("WHERE"),
+                            .text_color(theme.text_muted)
+                            .child(format!("{visible_existing_count} / {total_row_count} matching")),
                     )
-                    .child(div().flex_1().child(self.where_input.clone()))
+                    .child(div().flex_1())
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.info)
-                            .child("ORDER BY"),
-                    )
-                    .child(div().w(px(210.0)).child(self.order_by_input.clone()))
-                    .child(
-                        primary_button("grid-apply-where", "Apply", &theme).on_click(cx.listener(
-                            |this, _ev, _w, cx| {
-                                this.server_page_offset = 0;
-                                this.emit_server_query(cx);
+                        toolbar_button("grid-close-quick-filter", "✕", &theme).on_click(cx.listener(
+                            |this, _ev, window, cx| {
+                                this.toggle_quick_filter(window, cx);
                             },
                         )),
                     ),
@@ -2098,6 +2286,71 @@ impl Render for DataGridView {
                                     }),
                                 ),
                             )
+                    })),
+            )
+        } else {
+            None
+        };
+
+        // 3b. Go to Column Popover (matches V1 `Go to Column`)
+        let goto_column_popover = if self.show_goto_column {
+            Some(
+                v_flex()
+                    .id("grid-goto-col-popover")
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(140.0))
+                    .w(px(240.0))
+                    .max_h(px(340.0))
+                    .overflow_y_scroll()
+                    .p(px(6.0))
+                    .gap(px(2.0))
+                    .rounded(theme.r_md())
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("Go to Column"),
+                    )
+                    .children(result.columns.iter().enumerate().map(|(c_idx, name)| {
+                        let c_type = result.column_types.get(c_idx).cloned().unwrap_or_default();
+                        h_flex()
+                            .id(("goto-col-row", c_idx))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .gap(px(6.0))
+                            .rounded(theme.r_sm())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.jump_to_column(c_idx, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(name.clone()),
+                            )
+                            .when(!c_type.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .child(c_type),
+                                )
+                            })
                     })),
             )
         } else {
@@ -2338,6 +2591,7 @@ impl Render for DataGridView {
 
             v_flex()
                 .flex_1()
+                .h_full()
                 .min_h(px(0.0))
                 .child(
                     h_flex()
@@ -2372,13 +2626,129 @@ impl Render for DataGridView {
                 .child(transpose_body)
                 .into_any_element()
         } else {
-            // Header row
-            let mut header_row = h_flex()
-                .h(px(38.0))
-                .w_full()
-                .bg(theme.bg_header)
-                .border_b_1()
-                .border_color(theme.border)
+            // Helper to render a single crisp V1 column header cell with right-edge drag resize handle
+            let render_header_cell = |col_idx: usize, is_frozen: bool, cx: &mut Context<Self>| {
+                let col_w = self.col_widths.get(col_idx).copied().unwrap_or(DEFAULT_COL_WIDTH);
+                let col_name = result.columns[col_idx].clone();
+                let col_type = result.column_types.get(col_idx).cloned().unwrap_or_default();
+                let (sort_glyph, sort_active) = match &self.sort_col {
+                    Some((c, SortDirection::Asc)) if *c == col_idx => ("▲", true),
+                    Some((c, SortDirection::Desc)) if *c == col_idx => ("▼", true),
+                    _ => ("", false),
+                };
+                let is_pk = self
+                    .edit_context
+                    .primary_keys
+                    .iter()
+                    .any(|pk| pk.eq_ignore_ascii_case(&col_name));
+
+                h_flex()
+                    .id(("grid-col-hdr", col_idx))
+                    .relative()
+                    .w(px(col_w))
+                    .h_full()
+                    .flex_shrink_0()
+                    .pl(px(8.0))
+                    .pr(px(6.0))
+                    .gap(px(4.0))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .bg(theme.bg_header)
+                    .hover(move |s| s.bg(theme.bg_hover))
+                    .border_r_1()
+                    .border_color(if is_frozen {
+                        theme.border_focus
+                    } else {
+                        theme.border
+                    })
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.toggle_sort(col_idx, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                            this.open_header_context_menu(col_idx, ev.position, cx);
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .gap(px(4.0))
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .when(is_pk, |el| {
+                                        el.child(icon(DbxIcon::Key, 10.0, theme.warning))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .child(col_name),
+                                    ),
+                            )
+                            .when(!col_type.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(col_type),
+                                )
+                            }),
+                    )
+                    .when(sort_active, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(theme.accent)
+                                .flex_shrink_0()
+                                .child(sort_glyph),
+                        )
+                    })
+                    // Column drag-resize handle on right border
+                    .child(
+                        div()
+                            .id(("grid-col-resize", col_idx))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(5.0))
+                            .cursor_col_resize()
+                            .hover(move |s| s.bg(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    let start_w = this
+                                        .col_widths
+                                        .get(col_idx)
+                                        .copied()
+                                        .unwrap_or(DEFAULT_COL_WIDTH);
+                                    this.resizing_col =
+                                        Some((col_idx, f32::from(ev.position.x), start_w));
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+            };
+
+            // Header row: Pinned (# + frozen cols) | Scrollable columns viewport
+            let mut header_pinned = h_flex()
+                .h_full()
+                .flex_shrink_0()
                 .child(
                     div()
                         .w(px(ROW_NUM_COL_WIDTH))
@@ -2387,119 +2757,45 @@ impl Render for DataGridView {
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
+                        .bg(theme.bg_header)
                         .border_r_1()
                         .border_color(theme.border)
                         .text_xs()
                         .text_color(theme.text_muted)
                         .child("#"),
                 );
-
-            for &(col_idx, is_frozen) in &visible_cols {
-                let col_w = self.col_widths.get(col_idx).copied().unwrap_or(DEFAULT_COL_WIDTH);
-                let col_name = result.columns[col_idx].clone();
-                let col_type = result.column_types.get(col_idx).cloned().unwrap_or_default();
-                let (sort_glyph, sort_active) = match &self.sort_col {
-                    Some((c, SortDirection::Asc)) if *c == col_idx => ("▲", true),
-                    Some((c, SortDirection::Desc)) if *c == col_idx => ("▼", true),
-                    _ => ("⇅", false),
-                };
-                let is_pk = self
-                    .edit_context
-                    .primary_keys
-                    .iter()
-                    .any(|pk| pk.eq_ignore_ascii_case(&col_name));
-
-                header_row = header_row.child(
-                    h_flex()
-                        .id(("grid-col-hdr", col_idx))
-                        .w(px(col_w))
-                        .h_full()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .gap(px(4.0))
-                        .overflow_hidden()
-                        .cursor_pointer()
-                        .bg(theme.bg_header)
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .border_r_1()
-                        .border_color(if is_frozen {
-                            theme.border_focus
-                        } else {
-                            theme.border
-                        })
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.toggle_sort(col_idx, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
-                                cx.stop_propagation();
-                                this.open_header_context_menu(col_idx, ev.position, cx);
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .justify_center()
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .gap(px(4.0))
-                                        .w_full()
-                                        .overflow_hidden()
-                                        .child(if is_pk {
-                                            icon(DbxIcon::Key, 11.0, theme.warning).into_any_element()
-                                        } else {
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.text_muted)
-                                                .child("#")
-                                                .into_any_element()
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .child(col_name),
-                                        ),
-                                )
-                                .when(!col_type.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .pl(px(14.0))
-                                            .text_size(px(10.0))
-                                            .text_color(theme.text_muted)
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .child(col_type),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(if sort_active {
-                                    theme.accent
-                                } else {
-                                    theme.text_muted
-                                })
-                                .flex_shrink_0()
-                                .child(sort_glyph),
-                        ),
-                );
+            for &col_idx in &frozen_col_indices {
+                header_pinned = header_pinned.child(render_header_cell(col_idx, true, cx));
             }
+
+            let mut header_scrollable = h_flex().h_full().ml(px(-scroll_x));
+            for &col_idx in &scroll_col_indices {
+                header_scrollable = header_scrollable.child(render_header_cell(col_idx, false, cx));
+            }
+
+            let header_row = h_flex()
+                .h(px(HEADER_HEIGHT))
+                .w_full()
+                .flex_shrink_0()
+                .bg(theme.bg_header)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(header_pinned)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(header_scrollable),
+                );
 
             let list_result = result.clone();
             let list_indices = self.visible_row_indices.clone();
             let list_inserted = self.inserted_rows.clone();
             let list_deleted = self.deleted_rows.clone();
-            let list_cols = visible_cols.clone();
+            let list_frozen = frozen_col_indices.clone();
+            let list_scrollable = scroll_col_indices.clone();
             let list_widths = self.col_widths.clone();
             let list_staged = self.staged_edits.clone();
             let selected_cell = self.selected_cell;
@@ -2516,29 +2812,7 @@ impl Render for DataGridView {
                             if vis_idx < list_inserted.len() {
                                 let ins_idx = vis_idx;
                                 let ins_row = &list_inserted[ins_idx];
-                                let mut row_el = h_flex()
-                                    .h(px(28.0))
-                                    .w_full()
-                                    .bg(theme.success_bg)
-                                    .border_b_1()
-                                    .border_color(theme.success)
-                                    .child(
-                                        div()
-                                            .w(px(ROW_NUM_COL_WIDTH))
-                                            .h_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .border_r_1()
-                                            .border_color(theme.border_subtle)
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(theme.success)
-                                            .child(format!("+{}", ins_idx + 1)),
-                                    );
-
-                                for &(col_idx, is_frozen) in &list_cols {
+                                let build_ins_cell = |col_idx: usize, is_frozen: bool| {
                                     let col_w = list_widths
                                         .get(col_idx)
                                         .copied()
@@ -2554,61 +2828,107 @@ impl Render for DataGridView {
                                     let weak = grid_entity.clone();
                                     let weak_ctx = grid_entity.clone();
 
-                                    row_el = row_el.child(
+                                    div()
+                                        .id(("grid-ins-cell", ins_idx * 4096 + col_idx))
+                                        .w(px(col_w))
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .px(px(8.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .border_r_1()
+                                        .border_color(if is_frozen {
+                                            theme.border
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .when(is_selected, |el| {
+                                            el.bg(theme.bg_selected)
+                                                .border_1()
+                                                .border_color(theme.accent)
+                                        })
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(if is_null {
+                                            theme.text_null
+                                        } else {
+                                            theme.success
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(move |ev, window, cx| {
+                                            let clicks = ev.click_count();
+                                            let shift = ev.modifiers().shift;
+                                            let cmd =
+                                                ev.modifiers().platform || ev.modifiers().control;
+                                            let _ = weak.update(cx, |grid, cx| {
+                                                window.focus(&grid.focus_handle, cx);
+                                                if clicks >= 2 {
+                                                    grid.begin_inline_edit(
+                                                        rk, col_idx, window, cx,
+                                                    );
+                                                } else {
+                                                    grid.select_cell_with_modifiers(
+                                                        rk, col_idx, shift, cmd,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            let pos = ev.position;
+                                            let _ = weak_ctx.update(cx, |grid, cx| {
+                                                grid.open_cell_context_menu(rk, col_idx, pos, cx);
+                                            });
+                                        })
+                                        .child(text)
+                                };
+
+                                let mut pinned = h_flex()
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .child(
                                         div()
-                                            .id(("grid-ins-cell", ins_idx * 4096 + col_idx))
-                                            .w(px(col_w))
+                                            .w(px(ROW_NUM_COL_WIDTH))
                                             .h_full()
                                             .flex()
                                             .items_center()
+                                            .justify_end()
+                                            .pr(px(8.0))
                                             .flex_shrink_0()
-                                            .px(px(8.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .bg(theme.success_bg)
                                             .border_r_1()
-                                            .border_color(if is_frozen {
-                                                theme.border
-                                            } else {
-                                                theme.border_subtle
-                                            })
-                                            .when(is_selected, |el| {
-                                                el.bg(theme.bg_selected)
-                                                    .border_1()
-                                                    .border_color(theme.border_focus)
-                                            })
+                                            .border_color(theme.border)
                                             .text_xs()
-                                            .font_family("Menlo")
-                                            .text_color(if is_null {
-                                                theme.text_null
-                                            } else {
-                                                theme.success
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(move |ev, window, cx| {
-                                                let clicks = ev.click_count();
-                                                let shift = ev.modifiers().shift;
-                                                let cmd = ev.modifiers().platform || ev.modifiers().control;
-                                                let _ = weak.update(cx, |grid, cx| {
-                                                    window.focus(&grid.focus_handle, cx);
-                                                    if clicks >= 2 {
-                                                        grid.begin_inline_edit(rk, col_idx, window, cx);
-                                                    } else {
-                                                        grid.select_cell_with_modifiers(rk, col_idx, shift, cmd);
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
-                                                cx.stop_propagation();
-                                                let pos = ev.position;
-                                                let _ = weak_ctx.update(cx, |grid, cx| {
-                                                    grid.open_cell_context_menu(rk, col_idx, pos, cx);
-                                                });
-                                            })
-                                            .child(text),
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme.success)
+                                            .child(format!("+{}", ins_idx + 1)),
                                     );
+                                for &col_idx in &list_frozen {
+                                    pinned = pinned.child(build_ins_cell(col_idx, true));
                                 }
-                                return row_el;
+                                let mut scroll_cells = h_flex().h_full().ml(px(-scroll_x));
+                                for &col_idx in &list_scrollable {
+                                    scroll_cells = scroll_cells.child(build_ins_cell(col_idx, false));
+                                }
+
+                                return h_flex()
+                                    .h(px(ROW_HEIGHT))
+                                    .w_full()
+                                    .bg(theme.success_bg)
+                                    .border_b_1()
+                                    .border_color(theme.success)
+                                    .child(pinned)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .h_full()
+                                            .overflow_hidden()
+                                            .child(scroll_cells),
+                                    );
                             }
 
                             let existing_vis = vis_idx - list_inserted.len();
@@ -2621,7 +2941,7 @@ impl Render for DataGridView {
                             let row_bg = if is_deleted {
                                 theme.danger_bg
                             } else if row_selected {
-                                theme.bg_selected
+                                theme.bg_hover
                             } else if existing_vis % 2 == 0 {
                                 theme.bg_surface
                             } else {
@@ -2629,12 +2949,107 @@ impl Render for DataGridView {
                             };
 
                             let weak_rn = grid_entity.clone();
-                            let mut row_el = h_flex()
-                                .h(px(28.0))
-                                .w_full()
-                                .bg(row_bg)
-                                .border_b_1()
-                                .border_color(theme.border_subtle)
+                            let build_existing_cell = |row: &[serde_json::Value],
+                                                       col_idx: usize,
+                                                       is_frozen: bool| {
+                                let rk = GridRowKey::Existing(orig_row_idx);
+                                let col_w = list_widths
+                                    .get(col_idx)
+                                    .copied()
+                                    .unwrap_or(DEFAULT_COL_WIDTH);
+                                let staged = list_staged.get(&(orig_row_idx, col_idx));
+                                let raw_val = row.get(col_idx);
+                                let is_number =
+                                    matches!(raw_val, Some(serde_json::Value::Number(_)));
+                                let (text, is_null, is_modified) = raw_val
+                                    .map(|v| Self::effective_cell_preview(staged, v))
+                                    .unwrap_or_else(|| (SharedString::from(""), false, false));
+                                let is_selected = selected_cells.contains(&(rk, col_idx));
+                                let is_focus = selected_cell == Some((rk, col_idx));
+                                let type_color = if colorize
+                                    && !is_deleted
+                                    && !is_modified
+                                    && !is_null
+                                    && !is_selected
+                                {
+                                    list_result
+                                        .column_types
+                                        .get(col_idx)
+                                        .and_then(|ty| theme.grid_types.color_for_sql_type(ty))
+                                } else {
+                                    None
+                                };
+                                let weak = grid_entity.clone();
+                                let weak_ctx = grid_entity.clone();
+
+                                div()
+                                    .id(("grid-cell", orig_row_idx * 4096 + col_idx))
+                                    .w(px(col_w))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .when(is_number, |el| el.justify_end())
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .border_r_1()
+                                    .border_color(if is_frozen {
+                                        theme.border
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .when(is_modified && !is_deleted, |el| {
+                                        el.bg(theme.warning_bg)
+                                    })
+                                    .when(is_selected, |el| el.bg(theme.bg_selected))
+                                    .when(is_focus, |el| {
+                                        el.border_1().border_color(theme.accent)
+                                    })
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .text_color(if is_deleted {
+                                        theme.danger
+                                    } else if is_modified {
+                                        theme.warning
+                                    } else if is_null {
+                                        theme.text_null
+                                    } else if let Some(tc) = type_color {
+                                        tc
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(move |ev, window, cx| {
+                                        let click_count = ev.click_count();
+                                        let shift = ev.modifiers().shift;
+                                        let cmd =
+                                            ev.modifiers().platform || ev.modifiers().control;
+                                        let _ = weak.update(cx, |grid, cx| {
+                                            window.focus(&grid.focus_handle, cx);
+                                            if click_count >= 2 {
+                                                grid.begin_inline_edit(rk, col_idx, window, cx);
+                                            } else {
+                                                grid.select_cell_with_modifiers(
+                                                    rk, col_idx, shift, cmd,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        let pos = ev.position;
+                                        let _ = weak_ctx.update(cx, |grid, cx| {
+                                            grid.open_cell_context_menu(rk, col_idx, pos, cx);
+                                        });
+                                    })
+                                    .child(text)
+                            };
+
+                            let mut pinned = h_flex()
+                                .h_full()
+                                .flex_shrink_0()
                                 .child(
                                     div()
                                         .id(("grid-rn", orig_row_idx))
@@ -2642,10 +3057,16 @@ impl Render for DataGridView {
                                         .h_full()
                                         .flex()
                                         .items_center()
-                                        .justify_center()
+                                        .justify_end()
+                                        .pr(px(8.0))
                                         .flex_shrink_0()
+                                        .bg(if row_selected {
+                                            theme.bg_selected
+                                        } else {
+                                            theme.bg_header
+                                        })
                                         .border_r_1()
-                                        .border_color(theme.border_subtle)
+                                        .border_color(theme.border)
                                         .cursor_pointer()
                                         .text_xs()
                                         .text_color(if is_deleted {
@@ -2669,103 +3090,32 @@ impl Render for DataGridView {
                                         }),
                                 );
 
+                            let mut scroll_cells = h_flex().h_full().ml(px(-scroll_x));
                             if let Some(row) = list_result.rows.get(orig_row_idx) {
-                                let rk = GridRowKey::Existing(orig_row_idx);
-                                for &(col_idx, is_frozen) in &list_cols {
-                                    let col_w = list_widths
-                                        .get(col_idx)
-                                        .copied()
-                                        .unwrap_or(DEFAULT_COL_WIDTH);
-                                    let staged = list_staged.get(&(orig_row_idx, col_idx));
-                                    let raw_val = row.get(col_idx);
-                                    let is_number =
-                                        matches!(raw_val, Some(serde_json::Value::Number(_)));
-                                    let (text, is_null, is_modified) = raw_val
-                                        .map(|v| Self::effective_cell_preview(staged, v))
-                                        .unwrap_or_else(|| (SharedString::from(""), false, false));
-                                    let is_selected = selected_cells.contains(&(rk, col_idx));
-                                    let is_focus = selected_cell == Some((rk, col_idx));
-                                    let type_color = if colorize
-                                        && !is_deleted
-                                        && !is_modified
-                                        && !is_null
-                                        && !is_selected
-                                    {
-                                        list_result
-                                            .column_types
-                                            .get(col_idx)
-                                            .and_then(|ty| theme.grid_types.color_for_sql_type(ty))
-                                    } else {
-                                        None
-                                    };
-                                    let weak = grid_entity.clone();
-                                    let weak_ctx = grid_entity.clone();
-
-                                    row_el = row_el.child(
-                                        div()
-                                            .id(("grid-cell", orig_row_idx * 4096 + col_idx))
-                                            .w(px(col_w))
-                                            .h_full()
-                                            .flex()
-                                            .items_center()
-                                            .when(is_number, |el| el.justify_end())
-                                            .flex_shrink_0()
-                                            .px(px(8.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .border_r_1()
-                                            .border_color(if is_frozen {
-                                                theme.border
-                                            } else {
-                                                theme.border_subtle
-                                            })
-                                            .when(is_modified && !is_deleted, |el| {
-                                                el.bg(theme.warning_bg)
-                                            })
-                                            .when(is_selected, |el| el.bg(theme.bg_selected))
-                                            .when(is_focus, |el| {
-                                                el.border_1().border_color(theme.border_focus)
-                                            })
-                                            .text_xs()
-                                            .font_family("Menlo")
-                                            .text_color(if is_deleted {
-                                                theme.danger
-                                            } else if is_modified {
-                                                theme.warning
-                                            } else if is_null {
-                                                theme.text_null
-                                            } else if let Some(tc) = type_color {
-                                                tc
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(move |ev, window, cx| {
-                                                let click_count = ev.click_count();
-                                                let shift = ev.modifiers().shift;
-                                                let cmd = ev.modifiers().platform || ev.modifiers().control;
-                                                let _ = weak.update(cx, |grid, cx| {
-                                                    window.focus(&grid.focus_handle, cx);
-                                                    if click_count >= 2 {
-                                                        grid.begin_inline_edit(rk, col_idx, window, cx);
-                                                    } else {
-                                                        grid.select_cell_with_modifiers(rk, col_idx, shift, cmd);
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
-                                                cx.stop_propagation();
-                                                let pos = ev.position;
-                                                let _ = weak_ctx.update(cx, |grid, cx| {
-                                                    grid.open_cell_context_menu(rk, col_idx, pos, cx);
-                                                });
-                                            })
-                                            .child(text),
-                                    );
+                                for &col_idx in &list_frozen {
+                                    pinned = pinned.child(build_existing_cell(row, col_idx, true));
+                                }
+                                for &col_idx in &list_scrollable {
+                                    scroll_cells =
+                                        scroll_cells.child(build_existing_cell(row, col_idx, false));
                                 }
                             }
-                            row_el
+
+                            h_flex()
+                                .h(px(ROW_HEIGHT))
+                                .w_full()
+                                .bg(row_bg)
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .child(pinned)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .h_full()
+                                        .overflow_hidden()
+                                        .child(scroll_cells),
+                                )
                         })
                         .collect()
                 },
@@ -2774,13 +3124,117 @@ impl Render for DataGridView {
             .flex_1()
             .w_full();
 
+            // Crisp macOS-style interactive horizontal scrollbar when columns overflow horizontally
+            let h_scrollbar = if max_scroll_x > 1.0 {
+                let track_w = est_viewport_w.max(120.0);
+                let ratio = (est_viewport_w / scrollable_total_w.max(1.0)).clamp(0.12, 0.92);
+                let thumb_w = (track_w * ratio).max(36.0);
+                let thumb_travel = (track_w - thumb_w).max(1.0);
+                let thumb_left = (scroll_x / max_scroll_x) * thumb_travel;
+
+                Some(
+                    h_flex()
+                        .h(px(11.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .bg(theme.bg_header)
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .w(px(frozen_total_w))
+                                .h_full()
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(theme.border_subtle),
+                        )
+                        .child(
+                            div()
+                                .id("grid-h-scrollbar-track")
+                                .relative()
+                                .flex_1()
+                                .h_full()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                        let click_x = f32::from(ev.position.x);
+                                        // Nudge left/right on track click
+                                        if click_x > thumb_left + frozen_total_w + thumb_w {
+                                            this.horizontal_scroll_px = (this.horizontal_scroll_px
+                                                + est_viewport_w * 0.6)
+                                                .clamp(0.0, max_scroll_x);
+                                        } else {
+                                            this.horizontal_scroll_px = (this.horizontal_scroll_px
+                                                - est_viewport_w * 0.6)
+                                                .clamp(0.0, max_scroll_x);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("grid-h-scrollbar-thumb")
+                                        .absolute()
+                                        .top(px(2.0))
+                                        .left(px(thumb_left))
+                                        .w(px(thumb_w))
+                                        .h(px(7.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.border_focus)
+                                        .cursor_grab()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.dragging_h_scrollbar = Some((
+                                                    f32::from(ev.position.x),
+                                                    this.horizontal_scroll_px,
+                                                    max_scroll_x / thumb_travel,
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                ),
+                        ),
+                )
+            } else {
+                None
+            };
+
             v_flex()
+                .id("grid-2d-viewport")
                 .flex_1()
+                .h_full()
                 .min_h(px(0.0))
+                .min_w(px(0.0))
                 .w_full()
                 .overflow_hidden()
+                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _w, cx| {
+                    if max_scroll_x <= 0.0 {
+                        return;
+                    }
+                    let delta = ev.delta.pixel_delta(px(ROW_HEIGHT));
+                    let dx = f32::from(delta.x);
+                    let dy = f32::from(delta.y);
+                    let h_delta = if dx.abs() > 0.01 {
+                        dx
+                    } else if ev.modifiers.shift && dy.abs() > 0.01 {
+                        dy
+                    } else {
+                        0.0
+                    };
+                    if h_delta.abs() > 0.01 {
+                        let next = (this.horizontal_scroll_px - h_delta).clamp(0.0, max_scroll_x);
+                        if (next - this.horizontal_scroll_px).abs() > 0.05 {
+                            this.horizontal_scroll_px = next;
+                            cx.notify();
+                        }
+                    }
+                }))
                 .child(header_row)
                 .child(rows_list)
+                .children(h_scrollbar)
                 .into_any_element()
         };
 
@@ -2972,7 +3426,7 @@ impl Render for DataGridView {
             None
         };
 
-        // 9. Footer Bar (Row count, COUNT(*), Selection Stats, Pagination, Freeze, Multi-format Export)
+        // 9. V1-Parity Footer Bar (`Total: 51 | Shown: 51 | 5 ms | SELECT ...`  ...  `1 page  100 / page ▾  « ‹ 1 ›  Copy  Export ▾`)
         let stats_badge = self.selection_stats().map(|(cells, _nums, numeric)| {
             if let Some((sum, avg, min_v, max_v)) = numeric {
                 format!("{cells} cells • Sum {sum:.2} • Avg {avg:.2} • Min {min_v:.2} • Max {max_v:.2}")
@@ -2980,95 +3434,273 @@ impl Render for DataGridView {
                 format!("{cells} cells selected")
             }
         });
-        let count_label = if let Some(exact) = self.exact_row_count {
-            format!("{visible_existing_count}/{exact} rows • {total_cols} cols • {} ms", result.execution_time_ms)
-        } else {
-            format!("{visible_existing_count}/{total_row_count} rows • {total_cols} cols • {} ms", result.execution_time_ms)
-        };
+        let total_display = self
+            .exact_row_count
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| total_row_count.to_string());
         let current_page = (self.server_page_offset / self.server_page_size.max(1)) + 1;
+        let total_pages = self
+            .exact_row_count
+            .map(|c| ((c as usize).max(1) + self.server_page_size.max(1) - 1) / self.server_page_size.max(1))
+            .unwrap_or(1);
+        let can_prev = self.server_page_offset > 0;
+        let can_next = match self.exact_row_count {
+            Some(total) => (self.server_page_offset + self.server_page_size) < total as usize,
+            None => total_row_count >= self.server_page_size,
+        };
+        let executed_sql_preview: Option<String> = self.executed_sql.as_ref().map(|s| {
+            let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            if one_line.chars().count() > 86 {
+                format!("{}…", one_line.chars().take(85).collect::<String>())
+            } else {
+                one_line
+            }
+        });
+
+        let page_size_popover = if self.show_page_size_menu {
+            Some(
+                v_flex()
+                    .id("grid-page-size-popover")
+                    .absolute()
+                    .bottom(px(32.0))
+                    .right(px(160.0))
+                    .w(px(130.0))
+                    .p(px(4.0))
+                    .gap(px(2.0))
+                    .rounded(theme.r_md())
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(PAGE_SIZE_OPTIONS.iter().copied().enumerate().map(|(i, size)| {
+                        let active = self.server_page_size == size;
+                        h_flex()
+                            .id(("grid-pg-sz-opt", i))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .justify_between()
+                            .rounded(theme.r_sm())
+                            .cursor_pointer()
+                            .bg(if active { theme.bg_selected } else { theme.bg_popover })
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.server_page_size = size;
+                                this.server_page_offset = 0;
+                                this.show_page_size_menu = false;
+                                this.emit_server_query(cx);
+                            }))
+                            .child(format!("{size} / page"))
+                            .when(active, |el| el.child(icon(DbxIcon::Check, 11.0, theme.accent)))
+                    })),
+            )
+        } else {
+            None
+        };
 
         let grid_footer = h_flex()
-            .h(px(30.0))
+            .h(px(28.0))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.0))
-            .gap(px(8.0))
+            .gap(px(6.0))
             .bg(theme.bg_header)
             .border_t_1()
             .border_color(theme.border)
             .child(
                 div()
+                    .id("grid-count-btn")
                     .text_xs()
                     .text_color(theme.text_secondary)
                     .whitespace_nowrap()
-                    .child(count_label),
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(theme.text_primary))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if is_table_scoped {
+                            let w = this.where_input.read(cx).value().trim().to_string();
+                            cx.emit(DataGridEvent::RequestExactCount { where_clause: w });
+                        }
+                    }))
+                    .child(format!("Total: {total_display}")),
             )
-            .when(is_table_scoped, |el| {
-                el.child(toolbar_button("grid-count-btn", "COUNT(*)", &theme).on_click(
-                    cx.listener(|this, _ev, _w, cx| {
-                        let w = this.where_input.read(cx).value().trim().to_string();
-                        cx.emit(DataGridEvent::RequestExactCount { where_clause: w });
-                    }),
-                ))
+            .child(div().text_xs().text_color(theme.border).child("|"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .whitespace_nowrap()
+                    .child(format!("Shown: {visible_existing_count}")),
+            )
+            .child(div().text_xs().text_color(theme.border).child("|"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .whitespace_nowrap()
+                    .child(format!("{} ms", result.execution_time_ms)),
+            )
+            .when_some(executed_sql_preview, |el, sql_text| {
+                let copy_sql = self.executed_sql.clone().unwrap_or_default();
+                el.child(div().text_xs().text_color(theme.border).child("|"))
+                    .child(
+                        div()
+                            .id("grid-footer-sql")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .font_family("Menlo")
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(theme.text_primary))
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.to_string()));
+                                cx.emit(DataGridEvent::Notification("Copied SQL to clipboard".to_string()));
+                            }))
+                            .child(sql_text),
+                    )
             })
+            .when(self.executed_sql.is_none(), |el| el.child(div().flex_1()))
             .when_some(stats_badge, |el, s| el.child(badge(s, &theme)))
-            .child(div().flex_1())
             .when(is_table_scoped, |el| {
                 el.child(
-                    toolbar_button("grid-page-prev", "◀", &theme).on_click(cx.listener(
-                        |this, _ev, _w, cx| {
-                            if this.server_page_offset > 0 {
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .whitespace_nowrap()
+                        .child(if total_pages == 1 {
+                            "1 page".to_string()
+                        } else {
+                            format!("{total_pages} pages")
+                        }),
+                )
+                .child(
+                    div()
+                        .id("grid-page-size-btn")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(theme.r_sm())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .whitespace_nowrap()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.show_page_size_menu = !this.show_page_size_menu;
+                            this.show_export_menu = false;
+                            this.show_column_layout = false;
+                            this.show_goto_column = false;
+                            cx.notify();
+                        }))
+                        .child(format!("{} / page ▾", self.server_page_size)),
+                )
+                .child(
+                    div()
+                        .id("grid-page-first")
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(theme.r_sm())
+                        .cursor_pointer()
+                        .when(can_prev, |d| d.hover(move |s| s.bg(theme.bg_hover)))
+                        .text_xs()
+                        .text_color(if can_prev { theme.text_secondary } else { theme.text_null })
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if can_prev {
+                                this.server_page_offset = 0;
+                                this.emit_server_query(cx);
+                            }
+                        }))
+                        .child("«"),
+                )
+                .child(
+                    div()
+                        .id("grid-page-prev")
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(theme.r_sm())
+                        .cursor_pointer()
+                        .when(can_prev, |d| d.hover(move |s| s.bg(theme.bg_hover)))
+                        .text_xs()
+                        .text_color(if can_prev { theme.text_secondary } else { theme.text_null })
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if can_prev {
                                 this.server_page_offset = this
                                     .server_page_offset
                                     .saturating_sub(this.server_page_size);
                                 this.emit_server_query(cx);
                             }
-                        },
-                    )),
+                        }))
+                        .child("‹"),
                 )
                 .child(
                     div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(theme.r_sm())
+                        .bg(theme.bg_surface)
+                        .border_1()
+                        .border_color(theme.border)
                         .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(format!("P{current_page} ({})", self.server_page_size)),
+                        .text_color(theme.text_primary)
+                        .child(current_page.to_string()),
                 )
                 .child(
-                    toolbar_button("grid-page-next", "▶", &theme).on_click(cx.listener(
-                        |this, _ev, _w, cx| {
-                            this.server_page_offset += this.server_page_size;
-                            this.emit_server_query(cx);
-                        },
-                    )),
+                    div()
+                        .id("grid-page-next")
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(theme.r_sm())
+                        .cursor_pointer()
+                        .when(can_next, |d| d.hover(move |s| s.bg(theme.bg_hover)))
+                        .text_xs()
+                        .text_color(if can_next { theme.text_secondary } else { theme.text_null })
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if can_next {
+                                this.server_page_offset += this.server_page_size;
+                                this.emit_server_query(cx);
+                            }
+                        }))
+                        .child("›"),
                 )
             })
             .child(
-                toolbar_button("grid-freeze-toggle", format!("Freeze {}", self.frozen_cols), &theme)
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.frozen_cols = (this.frozen_cols + 1) % 3;
-                        this.horizontal_col_offset = 0;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                toolbar_button("grid-copy-active-fmt", format!("Copy {}", self.copy_format.label()), &theme)
+                div()
+                    .id("grid-copy-active-fmt")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(theme.r_sm())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.bg_hover))
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .whitespace_nowrap()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.copy_visible_formatted(this.copy_format, cx);
-                    })),
+                    }))
+                    .child("Copy"),
             )
             .child(
                 h_flex()
                     .id("grid-export-menu-btn")
-                    .px(px(7.0))
-                    .py(px(3.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
                     .gap(px(4.0))
                     .rounded(theme.r_sm())
                     .cursor_pointer()
                     .bg(if self.show_export_menu { theme.bg_selected } else { theme.bg_header })
                     .hover(move |s| s.bg(theme.bg_hover))
                     .text_xs()
-                    .text_color(theme.text_primary)
+                    .text_color(theme.text_secondary)
+                    .whitespace_nowrap()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.show_export_menu = !this.show_export_menu;
                         this.show_column_layout = false;
+                        this.show_goto_column = false;
+                        this.show_page_size_menu = false;
                         cx.notify();
                     }))
                     .child(icon(DbxIcon::Download, 11.0, theme.text_secondary))
@@ -3103,6 +3735,48 @@ impl Render for DataGridView {
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_grid_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    if this.show_column_layout
+                        || this.show_goto_column
+                        || this.show_page_size_menu
+                        || this.show_export_menu
+                    {
+                        this.show_column_layout = false;
+                        this.show_goto_column = false;
+                        this.show_page_size_menu = false;
+                        this.show_export_menu = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+                if let Some((col_idx, start_x, start_w)) = this.resizing_col {
+                    let delta = f32::from(ev.position.x) - start_x;
+                    if let Some(slot) = this.col_widths.get_mut(col_idx) {
+                        *slot = (start_w + delta).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                        cx.notify();
+                    }
+                } else if let Some((start_x, start_scroll, px_per_thumb_px)) =
+                    this.dragging_h_scrollbar
+                {
+                    let delta = f32::from(ev.position.x) - start_x;
+                    this.horizontal_scroll_px =
+                        (start_scroll + delta * px_per_thumb_px).clamp(0.0, max_scroll_x);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    if this.resizing_col.is_some() || this.dragging_h_scrollbar.is_some() {
+                        this.resizing_col = None;
+                        this.dragging_h_scrollbar = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .bg(theme.bg_surface)
             .child(grid_toolbar)
@@ -3110,6 +3784,7 @@ impl Render for DataGridView {
             .children(dml_feedback_banner)
             .child(
                 h_flex()
+                    .items_stretch()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
@@ -3120,6 +3795,8 @@ impl Render for DataGridView {
             .child(grid_footer)
             .children(dml_preview_bottom)
             .children(col_layout_popover)
+            .children(goto_column_popover)
+            .children(page_size_popover)
             .children(export_popover)
             .children(floating_cell_editor)
             .children(ctx_menu_overlay)

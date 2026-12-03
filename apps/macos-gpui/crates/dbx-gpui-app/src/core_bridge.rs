@@ -77,6 +77,8 @@ pub struct GpuiWorkspacePrefs {
     pub sql_uppercase_keywords: bool,
     pub sql_indent_spaces: u8,
     pub double_click_opens_table: bool,
+    #[serde(default = "default_sidebar_activation")]
+    pub sidebar_activation: String, // "single" (V1 default) | "double"
     pub sidebar_hover_reveal: bool,
     pub cell_color_coding: bool,
     pub block_dangerous_redis_commands: bool,
@@ -94,7 +96,7 @@ impl Default for GpuiWorkspacePrefs {
             show_welcome_on_start: true,
             welcome_page_mode: "workspace".to_string(),
             accent_palette: "blue".to_string(),
-            ui_palette: "cobalt".to_string(),
+            ui_palette: "pearl".to_string(),
             editor_theme: "auto".to_string(),
             layout_mode: "classic".to_string(),
             corner_style: "small".to_string(),
@@ -110,7 +112,8 @@ impl Default for GpuiWorkspacePrefs {
             auto_commit: true,
             sql_uppercase_keywords: true,
             sql_indent_spaces: 2,
-            double_click_opens_table: true,
+            double_click_opens_table: false,
+            sidebar_activation: "single".to_string(),
             sidebar_hover_reveal: true,
             cell_color_coding: true,
             block_dangerous_redis_commands: true,
@@ -120,6 +123,10 @@ impl Default for GpuiWorkspacePrefs {
             custom_snippets: Vec::new(),
         }
     }
+}
+
+fn default_sidebar_activation() -> String {
+    "single".to_string()
 }
 
 /// Sidebar connection group (folder) persisted in `data_dir/connection_groups.json`.
@@ -143,6 +150,79 @@ pub fn load_connection_groups(data_dir: &Path) -> Vec<ConnectionGroup> {
         .unwrap_or_default()
 }
 
+/// Load sidebar groups from DBX v1's shared `sidebar_layout` table in `dbx.db`,
+/// falling back to `connection_groups.json` if no layout exists yet.
+pub async fn load_connection_groups_from_storage(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+) -> Vec<ConnectionGroup> {
+    if let Ok(Some(layout)) = state.storage.load_sidebar_layout().await {
+        let mut group_meta: HashMap<String, (String, bool, Option<String>)> = HashMap::new();
+        if let Some(arr) = layout.get("groups").and_then(|v| v.as_array()) {
+            for g in arr {
+                let Some(id) = g.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let name = g
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Group")
+                    .to_string();
+                let collapsed = g
+                    .get("collapsed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let color = g.get("color").and_then(|v| v.as_str()).map(str::to_string);
+                group_meta.insert(id.to_string(), (name, !collapsed, color));
+            }
+        }
+        let mut children_by_group: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ordered_group_ids: Vec<String> = Vec::new();
+        if let Some(order) = layout.get("order").and_then(|v| v.as_array()) {
+            for node in order {
+                if node.get("type").and_then(|v| v.as_str()) == Some("group") {
+                    if let Some(gid) = node.get("id").and_then(|v| v.as_str()) {
+                        ordered_group_ids.push(gid.to_string());
+                        let mut cids = Vec::new();
+                        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                            for ch in children {
+                                if ch.get("type").and_then(|v| v.as_str()) == Some("connection") {
+                                    if let Some(cid) = ch.get("id").and_then(|v| v.as_str()) {
+                                        cids.push(cid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        children_by_group.insert(gid.to_string(), cids);
+                    }
+                }
+            }
+        }
+        for gid in group_meta.keys() {
+            if !ordered_group_ids.contains(gid) {
+                ordered_group_ids.push(gid.clone());
+            }
+        }
+        let groups: Vec<ConnectionGroup> = ordered_group_ids
+            .into_iter()
+            .filter_map(|gid| {
+                let (name, expanded, color) = group_meta.remove(&gid)?;
+                Some(ConnectionGroup {
+                    connection_ids: children_by_group.remove(&gid).unwrap_or_default(),
+                    id: gid,
+                    name,
+                    color,
+                    expanded,
+                })
+            })
+            .collect();
+        if !groups.is_empty() {
+            return groups;
+        }
+    }
+    load_connection_groups(data_dir)
+}
+
 pub fn save_connection_groups(
     data_dir: &Path,
     groups: &[ConnectionGroup],
@@ -150,6 +230,56 @@ pub fn save_connection_groups(
     let path = data_dir.join("connection_groups.json");
     let raw = serde_json::to_string_pretty(groups).map_err(|e| e.to_string())?;
     std::fs::write(&path, raw).map_err(|e| e.to_string())
+}
+
+/// Persist sidebar groups into DBX v1's `sidebar_layout` table in `dbx.db` as well as `connection_groups.json`.
+pub async fn save_connection_groups_to_storage(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+    groups: &[ConnectionGroup],
+    all_connection_ids: &[String],
+) {
+    let _ = save_connection_groups(data_dir, groups);
+    let mut assigned = std::collections::HashSet::new();
+    let groups_json: Vec<serde_json::Value> = groups
+        .iter()
+        .map(|g| {
+            serde_json::json!({
+                "id": g.id,
+                "name": g.name,
+                "collapsed": !g.expanded,
+                "color": g.color,
+            })
+        })
+        .collect();
+    let mut order_json: Vec<serde_json::Value> = groups
+        .iter()
+        .map(|g| {
+            let children: Vec<serde_json::Value> = g
+                .connection_ids
+                .iter()
+                .map(|cid| {
+                    assigned.insert(cid.clone());
+                    serde_json::json!({ "type": "connection", "id": cid })
+                })
+                .collect();
+            serde_json::json!({
+                "type": "group",
+                "id": g.id,
+                "children": children,
+            })
+        })
+        .collect();
+    for cid in all_connection_ids {
+        if !assigned.contains(cid) {
+            order_json.push(serde_json::json!({ "type": "connection", "id": cid }));
+        }
+    }
+    let payload = serde_json::json!({
+        "groups": groups_json,
+        "order": order_json,
+    });
+    let _ = state.storage.save_sidebar_layout(&payload).await;
 }
 
 // ───────────────────── Exact 11-Engine v1 Catalog ─────────────────────
@@ -1360,9 +1490,11 @@ pub struct ConnectionSchemaSnapshot {
     pub databases: Vec<DatabaseInfo>,
     pub active_database: String,
     pub schemas: Vec<String>,
+    pub schema_comments: HashMap<String, String>,
     pub active_schema: Option<String>,
     pub tables: Vec<TableInfo>,
     pub objects: SchemaObjectsSnapshot,
+    pub server_version: Option<String>,
 }
 
 /// Connect directly via `dbx-core` and fetch databases, schemas, tables/collections/indices/topics for all 11 engines.
@@ -1469,9 +1601,11 @@ async fn connect_mq_schema(
             databases,
             active_database,
             schemas: Vec::new(),
+            schema_comments: HashMap::new(),
             active_schema: None,
             tables,
             objects: SchemaObjectsSnapshot::default(),
+            server_version: None,
         });
     }
     #[cfg(not(feature = "mq-admin"))]
@@ -1510,9 +1644,11 @@ async fn connect_es_schema(
         }],
         active_database: "indices".to_string(),
         schemas: Vec::new(),
+        schema_comments: HashMap::new(),
         active_schema: None,
         tables,
         objects: SchemaObjectsSnapshot::default(),
+        server_version: None,
     })
 }
 
@@ -1558,9 +1694,11 @@ async fn connect_redis_schema(
         databases,
         active_database,
         schemas: Vec::new(),
+        schema_comments: HashMap::new(),
         active_schema: None,
         tables: Vec::new(),
         objects: SchemaObjectsSnapshot::default(),
+        server_version: None,
     })
 }
 
@@ -1615,9 +1753,11 @@ async fn connect_mongo_schema(
         databases,
         active_database,
         schemas: Vec::new(),
+        schema_comments: HashMap::new(),
         active_schema: None,
         tables,
         objects: SchemaObjectsSnapshot::default(),
+        server_version: None,
     })
 }
 
@@ -1639,7 +1779,7 @@ async fn connect_sql_schema(
 
     Box::pin(state.get_or_create_pool(&config.id, initial_db)).await?;
 
-    let databases = dbx_core::schema::list_databases_core(state, &config.id)
+    let mut databases = dbx_core::schema::list_databases_core(state, &config.id)
         .await
         .unwrap_or_else(|_| {
             vec![DatabaseInfo {
@@ -1654,6 +1794,20 @@ async fn connect_sql_schema(
             }]
         });
 
+    // Match V1 sidebar: hide PostgreSQL template databases (`template0`/`template1`) unless system schemas enabled.
+    if config.db_type == DatabaseType::Postgres && !config.show_system_schemas {
+        databases.retain(|d| {
+            !d.name.eq_ignore_ascii_case("template0") && !d.name.eq_ignore_ascii_case("template1")
+        });
+    }
+    // Sort configured default database first (matches V1 `shopflow Default` at top).
+    if let Some(def_db) = configured_db {
+        if let Some(pos) = databases.iter().position(|d| d.name == def_db) {
+            let item = databases.remove(pos);
+            databases.insert(0, item);
+        }
+    }
+
     let active_database = if let Some(db) = configured_db {
         db.to_string()
     } else if let Some(first) = databases.first() {
@@ -1662,9 +1816,17 @@ async fn connect_sql_schema(
         "main".to_string()
     };
 
-    let schemas = dbx_core::schema::list_schemas_core(state, &config.id, &active_database)
+    let schema_infos = dbx_core::schema::list_schema_infos_core(state, &config.id, &active_database)
         .await
         .unwrap_or_default();
+    let mut schemas = Vec::with_capacity(schema_infos.len());
+    let mut schema_comments = HashMap::new();
+    for info in schema_infos {
+        if let Some(comment) = info.comment.filter(|c| !c.trim().is_empty()) {
+            schema_comments.insert(info.name.clone(), comment);
+        }
+        schemas.push(info.name);
+    }
 
     let active_schema = if schemas.iter().any(|s| s == "public") {
         Some("public".to_string())
@@ -1689,13 +1851,40 @@ async fn connect_sql_schema(
 
     let objects = load_schema_objects(state, &config.id, &active_database, schema_arg).await;
 
+    // Fetch server version string for V1 connection hover tooltip.
+    let version_sql = match config.db_type {
+        DatabaseType::Postgres | DatabaseType::Mysql | DatabaseType::ClickHouse => {
+            Some("SELECT version()")
+        }
+        DatabaseType::Sqlite => Some("SELECT sqlite_version()"),
+        DatabaseType::SqlServer => Some("SELECT @@VERSION"),
+        _ => None,
+    };
+    let server_version = if let Some(vsql) = version_sql {
+        execute_sql(state, &config.id, &active_database, None, vsql, None, 1)
+            .await
+            .ok()
+            .and_then(|res| {
+                res.rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     Ok(ConnectionSchemaSnapshot {
         databases,
         active_database,
         schemas,
+        schema_comments,
         active_schema,
         tables,
         objects,
+        server_version,
     })
 }
 
@@ -1729,13 +1918,22 @@ pub async fn load_schema_objects(
     }
 }
 
-/// Lazily load schemas & tables (or MongoDB collections / ES indices / MQ topics) for a specific database node.
+/// Lazily load schemas, schema comments, tables, and objects for a specific database node.
 pub async fn load_database_tables(
     state: &Arc<AppState>,
     connection_id: &str,
     db_type: DatabaseType,
     database: &str,
-) -> Result<(Vec<String>, Option<String>, Vec<TableInfo>), String> {
+) -> Result<
+    (
+        Vec<String>,
+        HashMap<String, String>,
+        Option<String>,
+        Vec<TableInfo>,
+        SchemaObjectsSnapshot,
+    ),
+    String,
+> {
     if db_type == DatabaseType::MongoDb {
         let cols =
             dbx_core::mongo_ops::mongo_list_collections_core(state, connection_id, database)
@@ -1751,7 +1949,13 @@ pub async fn load_database_tables(
                 parent_name: None,
             })
             .collect();
-        return Ok((Vec::new(), None, tables));
+        return Ok((
+            Vec::new(),
+            HashMap::new(),
+            None,
+            tables,
+            SchemaObjectsSnapshot::default(),
+        ));
     }
 
     if db_type == DatabaseType::Elasticsearch {
@@ -1768,7 +1972,13 @@ pub async fn load_database_tables(
                 parent_name: None,
             })
             .collect();
-        return Ok((Vec::new(), None, tables));
+        return Ok((
+            Vec::new(),
+            HashMap::new(),
+            None,
+            tables,
+            SchemaObjectsSnapshot::default(),
+        ));
     }
 
     #[cfg(feature = "mq-admin")]
@@ -1796,22 +2006,37 @@ pub async fn load_database_tables(
                 parent_name: None,
             })
             .collect();
-        return Ok((Vec::new(), None, tables));
+        return Ok((
+            Vec::new(),
+            HashMap::new(),
+            None,
+            tables,
+            SchemaObjectsSnapshot::default(),
+        ));
     }
 
-    let schemas = dbx_core::schema::list_schemas_core(state, connection_id, database)
+    let schema_infos = dbx_core::schema::list_schema_infos_core(state, connection_id, database)
         .await
         .unwrap_or_default();
+    let mut schemas = Vec::with_capacity(schema_infos.len());
+    let mut schema_comments = HashMap::new();
+    for info in schema_infos {
+        if let Some(comment) = info.comment.filter(|c| !c.trim().is_empty()) {
+            schema_comments.insert(info.name.clone(), comment);
+        }
+        schemas.push(info.name);
+    }
     let active_schema = if schemas.iter().any(|s| s == "public") {
         Some("public".to_string())
     } else {
         schemas.first().cloned()
     };
+    let schema_arg = active_schema.as_deref().unwrap_or("");
     let tables = dbx_core::schema::list_tables_core(
         state,
         connection_id,
         database,
-        active_schema.as_deref().unwrap_or(""),
+        schema_arg,
         None,
         Some(1000),
         None,
@@ -1819,17 +2044,18 @@ pub async fn load_database_tables(
         None,
     )
     .await?;
-    Ok((schemas, active_schema, tables))
+    let objects = load_schema_objects(state, connection_id, database, schema_arg).await;
+    Ok((schemas, schema_comments, active_schema, tables, objects))
 }
 
-/// Lazily load tables for a specific schema within a database.
+/// Lazily load tables and schema objects (functions, sequences, extensions) for a specific schema.
 pub async fn load_tables_for_schema(
     state: &Arc<AppState>,
     connection_id: &str,
     database: &str,
     schema: &str,
-) -> Result<Vec<TableInfo>, String> {
-    dbx_core::schema::list_tables_core(
+) -> Result<(Vec<TableInfo>, SchemaObjectsSnapshot), String> {
+    let tables = dbx_core::schema::list_tables_core(
         state,
         connection_id,
         database,
@@ -1840,7 +2066,9 @@ pub async fn load_tables_for_schema(
         None,
         None,
     )
-    .await
+    .await?;
+    let objects = load_schema_objects(state, connection_id, database, schema).await;
+    Ok((tables, objects))
 }
 
 /// Lazily load columns for a specific table node.
@@ -2871,6 +3099,36 @@ mod tests {
         .await
         .expect("execute_dml_statements delete");
         assert_eq!(del_affected, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn v1_sidebar_layout_groups_and_prefs_defaults_roundtrip() {
+        let prefs = GpuiWorkspacePrefs::default();
+        assert_eq!(prefs.ui_palette, "pearl");
+        assert_eq!(prefs.sidebar_activation, "single");
+        assert!(!prefs.double_click_opens_table);
+
+        let tmp = std::env::temp_dir().join(format!("dbx-gpui-groups-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let state = init_dbx_core_with_policy(&tmp, SecretKeyPolicy::ManagedDataDir)
+            .await
+            .expect("init_dbx_core");
+
+        let all_ids = vec!["conn-pg".to_string(), "conn-redis".to_string()];
+        let groups = vec![ConnectionGroup {
+            id: "grp-databases".to_string(),
+            name: "databases".to_string(),
+            color: None,
+            expanded: true,
+            connection_ids: all_ids.clone(),
+        }];
+        save_connection_groups_to_storage(&state, &tmp, &groups, &all_ids).await;
+        let loaded = load_connection_groups_from_storage(&state, &tmp).await;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "databases");
+        assert_eq!(loaded[0].connection_ids, vec!["conn-pg", "conn-redis"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

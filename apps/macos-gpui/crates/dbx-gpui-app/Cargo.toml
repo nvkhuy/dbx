@@ -1,8 +1,12 @@
 [package]
 name = "dbx-gpui-app"
-version = "0.1.0"
+version = "0.6.75"
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "DBX"
+path = "src/main.rs"
 
 [features]
 default = ["sqlite-bundled", "os-keyring", "mq-admin", "sqlserver-native-attention", "system-fonts"]

@@ -155,9 +155,9 @@ impl DiffCompareView {
         cx.notify();
 
         let task = Tokio::spawn(cx, async move {
-            let (_, src_sc, src_tables) =
+            let (_, _, src_sc, src_tables, _) =
                 load_database_tables(&state, &src.id, src.db_type, &src_db).await?;
-            let (_, dst_sc, dst_tables) =
+            let (_, _, dst_sc, dst_tables, _) =
                 load_database_tables(&state, &dst.id, dst.db_type, &dst_db).await?;
             let src_schema = src_sc.unwrap_or_default();
             let dst_schema = dst_sc.unwrap_or_default();

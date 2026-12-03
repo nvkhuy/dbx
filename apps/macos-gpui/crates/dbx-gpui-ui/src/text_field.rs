@@ -28,6 +28,7 @@ pub struct TextFieldView {
     cursor: usize,
     masked: bool,
     monospace: bool,
+    height_px: f32,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
 }
@@ -57,9 +58,15 @@ impl TextFieldView {
             cursor: 0,
             masked: false,
             monospace: false,
+            height_px: 28.0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    pub fn with_height(mut self, height_px: f32) -> Self {
+        self.height_px = height_px.clamp(20.0, 44.0);
+        self
     }
 
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
@@ -491,7 +498,7 @@ impl Render for TextFieldView {
                     cx.notify();
                 }),
             )
-            .h(px(28.0))
+            .h(px(self.height_px))
             .w_full()
             .px(px(8.0))
             .rounded(theme.r_sm())
