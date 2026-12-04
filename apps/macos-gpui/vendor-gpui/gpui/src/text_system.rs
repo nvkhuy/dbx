@@ -1409,3 +1409,19 @@ mod missing_glyph_tests {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
     }
 }
+
+
+/// DBX: when enabled, glyphs render like WebKit's `-webkit-font-smoothing: antialiased`
+/// (no CoreGraphics stroke dilation). Mirrors V1's `fontSmoothing` editor setting.
+static WEBKIT_ANTIALIASED_TEXT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable or disable WebKit-style antialiased text rendering (no font smoothing dilation).
+pub fn set_webkit_antialiased_text(enabled: bool) {
+    WEBKIT_ANTIALIASED_TEXT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether WebKit-style antialiased text rendering is enabled.
+pub fn webkit_antialiased_text() -> bool {
+    WEBKIT_ANTIALIASED_TEXT.load(std::sync::atomic::Ordering::Relaxed)
+}

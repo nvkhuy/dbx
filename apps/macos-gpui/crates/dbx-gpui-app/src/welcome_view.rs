@@ -4,12 +4,12 @@ use dbx_core::models::connection::{ConnectionConfig, DatabaseType};
 use dbx_core::persistence::history::HistoryEntry;
 use dbx_core::persistence::saved_sql::SavedSqlFile;
 use dbx_gpui_ui::{
-    DbxIcon, DbxTheme, badge, db_logo, h_flex, icon, primary_button, prod_badge, readonly_badge,
-    toolbar_button, v_flex,
+    DbxIcon, DbxTheme, database_icon, db_logo, h_flex, icon, lucide, primary_button, toolbar_button, v_flex,
+    with_alpha,
 };
-use gpui::{Context, EventEmitter, Rgba, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, EventEmitter, Rgba, SharedString, Window, div, prelude::*, px, rgb};
 
-use crate::core_bridge::{V1_ENGINES, db_logo_key_for_config, v1_engine_for_config};
+use crate::core_bridge::{V1_ENGINES, db_logo_key_for_config};
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -18,8 +18,11 @@ pub enum WelcomeEvent {
     NewConnectionForEngine(&'static str),
     NewQuery,
     OpenDemoSqlite,
-    SelectConnection(ConnectionConfig),
+    /// Quick Start row (V1 `open-connection-query`).
+    OpenConnectionQuery(ConnectionConfig),
     LoadHistorySql { title: String, sql: String },
+    /// Open a SQL Library file (V1 `open-saved-sql`).
+    OpenSavedSql(String),
     OpenHistory,
     OpenQuickOpen,
     OpenSettings,
@@ -38,6 +41,21 @@ pub struct WelcomeView {
     history: Vec<HistoryEntry>,
     saved_sql: Vec<SavedSqlFile>,
     welcome_page_mode: String,
+    /// V1 `dbx-recent-connection-ids-v1`.
+    recent_ids: Vec<String>,
+    /// V1 SQL Library files ranked for the Query History card.
+    library_items: Vec<WelcomeSqlItem>,
+}
+
+/// V1 `WelcomeSavedSqlHistoryItem`.
+#[derive(Clone, Debug)]
+pub struct WelcomeSqlItem {
+    pub id: String,
+    pub name: String,
+    pub connection_name: String,
+    pub database: Option<String>,
+    pub folder_name: Option<String>,
+    pub open_count: i64,
 }
 
 impl EventEmitter<WelcomeEvent> for WelcomeView {}
@@ -61,6 +79,8 @@ impl WelcomeView {
             history,
             saved_sql: Vec::new(),
             welcome_page_mode: "workspace".to_string(),
+            recent_ids: Vec::new(),
+            library_items: Vec::new(),
         }
     }
 
@@ -98,6 +118,13 @@ impl WelcomeView {
         cx.notify();
     }
 
+    pub fn set_v1_library(&mut self, recent_ids: Vec<String>, items: Vec<WelcomeSqlItem>, cx: &mut Context<Self>) {
+        self.recent_ids = recent_ids;
+        self.library_items = items;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
     fn connection_color(conn: &ConnectionConfig, fallback: Rgba) -> Rgba {
         if let Some(hex) = conn.color.as_deref() {
             let trimmed = hex.trim().trim_start_matches('#');
@@ -223,447 +250,503 @@ impl WelcomeView {
             )
     }
 
-    fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `rankRecentConnections`: V1 recent ids first (max 5), then the saved order.
+    fn ranked_recent_connections(&self) -> Vec<&ConnectionConfig> {
+        let mut out: Vec<&ConnectionConfig> = Vec::new();
+        for id in &self.recent_ids {
+            if out.len() == MAX_RECENT_CONNECTIONS {
+                return out;
+            }
+            if let Some(c) = self.connections.iter().find(|c| &c.id == id) {
+                if !out.iter().any(|o| o.id == c.id) {
+                    out.push(c);
+                }
+            }
+        }
+        for c in &self.connections {
+            if out.len() == MAX_RECENT_CONNECTIONS {
+                break;
+            }
+            if !out.iter().any(|o| o.id == c.id) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn render_dashboard(&self, viewport_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let v1 = theme.v1;
+        let muted = v1.muted_foreground;
+        let fg = v1.foreground;
         let total_conns = self.connections.len();
         let connected_count = self.connected_ids.len();
+        // `new Set(connections.map(c => c.driver_profile || c.db_type)).size`
         let db_types_count = self
             .connections
             .iter()
-            .map(|c| v1_engine_for_config(c).key)
+            .map(|c| c.driver_profile.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| c.db_type.as_str().to_string()))
             .collect::<HashSet<_>>()
             .len();
-
-        // V1-exact KPI stat card (`WelcomeScreen.vue` lines 146-163)
-        let stat_card = |label: &'static str, value: String, stat_icon: DbxIcon| {
-            v_flex()
-                .flex_1()
+        let card = || {
+            div()
                 .min_w(px(0.0))
+                .overflow_hidden()
+                .rounded(theme.r_lg())
+                .border_1()
+                .border_color(v1.border)
+        };
+        let card_header = |title: AnyElement| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(v1.border)
                 .px(px(16.0))
                 .py(px(12.0))
-                .gap(px(8.0))
-                .rounded(theme.r_lg())
-                .bg(theme.bg_header)
-                .border_1()
-                .border_color(theme.border)
+                .child(title)
+        };
+        let title_text = |t: &'static str| {
+            div().text_size(px(14.0)).line_height(px(20.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(fg).child(t)
+        };
+
+        // Stats (`rounded-lg border bg-muted/20 px-4 py-3`).
+        let stat_card = |label: &'static str, value: usize, icon_name: &'static str| {
+            card()
+                .flex_1()
+                .bg(with_alpha(v1.muted, 0.2))
+                .px(px(16.0))
+                .py(px(12.0))
                 .child(
-                    h_flex()
-                        .gap(px(6.0))
-                        .child(icon(stat_icon, 13.0, theme.text_muted))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .truncate()
-                                .child(label),
-                        ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(muted)
+                        .child(div().flex_shrink_0().child(lucide(icon_name, 14.0, muted)))
+                        .child(div().min_w(px(0.0)).truncate().child(label)),
                 )
                 .child(
                     div()
-                        .text_2xl()
+                        .mt(px(8.0))
+                        .text_size(px(24.0))
+                        .line_height(px(32.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(value),
+                        .text_color(fg)
+                        .child(value.to_string()),
                 )
         };
+        let stats_row = viewport_w >= 640.0;
+        let stats = div()
+            .flex()
+            .when(stats_row, |el| el.flex_row())
+            .when(!stats_row, |el| el.flex_col())
+            .min_w(px(0.0))
+            .gap(px(12.0))
+            .child(stat_card("Connections", total_conns, "database"))
+            .child(stat_card("Connected", connected_count, "shield-check"))
+            .child(stat_card("Database Types", db_types_count, "sparkles"));
 
-        // V1-exact Quick Start connection rows (`WelcomeScreen.vue` lines 171-184)
-        let visible_conns: Vec<&ConnectionConfig> = self.connections.iter().take(6).collect();
-        let conn_count = visible_conns.len();
-        let mut quick_conn_rows = v_flex();
-        for (idx, conn) in visible_conns.into_iter().enumerate() {
-            let is_connected = self.connected_ids.contains(&conn.id);
-            let bar_color = Self::connection_color(conn, theme.border_focus);
+        // Quick Start rows.
+        let recent = self.ranked_recent_connections();
+        let recent_len = recent.len();
+        let mut quick_rows = div().flex().flex_col();
+        for (idx, conn) in recent.into_iter().enumerate() {
+            let bar = conn
+                .color
+                .as_deref()
+                .and_then(parse_hex)
+                .unwrap_or_else(|| rgb(0x9ca3af));
             let conn_clone = conn.clone();
-            let engine_label = v1_engine_for_config(conn).label;
-            let subtitle = if conn.port > 0 {
-                format!("{engine_label} · {}:{}", conn.host, conn.port)
-            } else if !conn.host.is_empty() {
-                format!("{engine_label} · {}", conn.host)
-            } else {
-                engine_label.to_string()
-            };
-
-            quick_conn_rows = quick_conn_rows.child(
-                h_flex()
+            quick_rows = quick_rows.child(
+                div()
                     .id(("welcome-conn-row", idx))
+                    .flex()
+                    .flex_row()
                     .w_full()
-                    .px(px(16.0))
-                    .py(px(11.0))
+                    .min_w(px(0.0))
+                    .items_center()
                     .gap(px(12.0))
-                    .when(idx + 1 < conn_count, |el| {
-                        el.border_b_1().border_color(theme.border_subtle)
-                    })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
+                    .overflow_hidden()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .when(idx + 1 < recent_len, |el| el.border_b_1().border_color(v1.border))
+                    .hover(move |s| s.bg(with_alpha(v1.muted, 0.4)))
                     .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                        cx.emit(WelcomeEvent::SelectConnection(conn_clone.clone()));
+                        cx.emit(WelcomeEvent::OpenConnectionQuery(conn_clone.clone()));
                     }))
-                    .child(db_logo(db_logo_key_for_config(conn), 16.0))
-                    .child(div().w(px(3.0)).h(px(20.0)).rounded(px(2.0)).bg(bar_color))
+                    .child(database_icon(db_logo_key_for_config(conn), 16.0))
+                    .child(div().flex_shrink_0().h(px(20.0)).w(px(4.0)).rounded_full().bg(bar))
                     .child(
-                        v_flex()
+                        div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w(px(0.0))
-                            .gap(px(1.0))
                             .child(
-                                h_flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.text_primary)
-                                            .truncate()
-                                            .child(conn.name.clone()),
-                                    )
-                                    .when(is_connected, |el| {
-                                        el.child(
-                                            div()
-                                                .size(px(6.0))
-                                                .rounded(px(3.0))
-                                                .bg(theme.success),
-                                        )
-                                    })
-                                    .when(conn.is_production, |el| el.child(prod_badge(&theme)))
-                                    .when(conn.read_only, |el| {
-                                        el.child(readonly_badge(None, &theme))
-                                    }),
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(redacted_name_label(conn)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
                                     .truncate()
-                                    .child(subtitle),
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(muted)
+                                    .child(redacted_option_subtitle(conn)),
                             ),
                     )
-                    .child(icon(DbxIcon::FilePlus, 14.0, theme.text_muted)),
+                    .child(div().flex_shrink_0().child(lucide("file-plus-corner", 16.0, muted))),
+            );
+        }
+        if recent_len == 0 {
+            quick_rows = quick_rows.child(
+                div().px(px(16.0)).py(px(32.0)).text_size(px(14.0)).text_color(muted).child("No connections"),
             );
         }
 
-        // V1-exact Shortcuts card rows (`WelcomeScreen.vue` lines 191-208)
-        let shortcut_row = |id: &'static str, ic: DbxIcon, label: &'static str| {
-            h_flex()
+        // Shortcuts (`grid gap-1 p-2`, rows `px-3 py-2 text-sm gap-2 rounded-md`).
+        let shortcut = |id: &'static str, icon_name: &'static str, label: &'static str| {
+            div()
                 .id(id)
-                .w_full()
+                .flex()
+                .flex_row()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(8.0))
+                .overflow_hidden()
+                .rounded(theme.r_md())
                 .px(px(12.0))
                 .py(px(8.0))
-                .gap(px(8.0))
-                .rounded(theme.r_md())
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.bg_hover))
-                .child(icon(ic, 14.0, theme.text_secondary))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text_primary)
-                        .truncate()
-                        .child(label),
-                )
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(fg)
+                .hover(move |s| s.bg(with_alpha(v1.muted, 0.5)))
+                .child(div().flex_shrink_0().child(lucide(icon_name, 16.0, fg)))
+                .child(div().min_w(px(0.0)).truncate().child(label))
         };
+        // The tip's Search icon is inline (`mr-1 inline h-3.5`): indent the first line by
+        // the icon width so wrapped lines run underneath it, as in V1.
+        let tip = div()
+            .relative()
+            .mt(px(8.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .rounded(theme.r_md())
+            .bg(with_alpha(v1.muted, 0.3))
+            .px(px(12.0))
+            .py(px(8.0))
+            .text_size(px(12.0))
+            .line_height(px(20.0))
+            .text_color(muted)
+            .child(div().absolute().left(px(12.0)).top(px(11.0)).child(lucide("search", 14.0, muted)))
+            .child("\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}You can also expand connections on the left and right-click databases or tables for more actions.");
+        let shortcuts = card()
+            .child(card_header(title_text("Shortcuts").into_any_element()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.0))
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .child(shortcut("welcome-new-conn", "plus", "New Connection").on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(WelcomeEvent::NewConnection);
+                    })))
+                    .child(shortcut("welcome-new-query", "file-plus-corner", "New Query").on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(WelcomeEvent::NewQuery);
+                    })))
+                    .child(shortcut("welcome-history", HISTORY_ICON, "History").on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(WelcomeEvent::OpenHistory);
+                    })))
+                    .child(shortcut("welcome-import", "download", "Import Connections").on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(WelcomeEvent::OpenTransfer);
+                    })))
+                    .child(tip),
+            );
 
-        // V1-exact Query History / Saved SQL card (`WelcomeScreen.vue` lines 212-236)
-        let mut history_rows = v_flex();
-        if !self.saved_sql.is_empty() {
-            let count = self.saved_sql.len().min(6);
-            for (idx, file) in self.saved_sql.iter().take(6).enumerate() {
-                let title = file.name.clone();
-                let sql = file.sql.clone();
-                history_rows = history_rows.child(
-                    h_flex()
-                        .id(("welcome-saved-row", idx))
-                        .w_full()
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .gap(px(10.0))
-                        .when(idx + 1 < count, |el| {
-                            el.border_b_1().border_color(theme.border_subtle)
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(WelcomeEvent::LoadHistorySql {
-                                title: title.clone(),
-                                sql: sql.clone(),
-                            });
-                        }))
-                        .child(icon(DbxIcon::History, 14.0, theme.text_muted))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_primary)
-                                        .truncate()
-                                        .child(file.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.text_muted)
-                                        .truncate()
-                                        .child(file.database.clone()),
-                                ),
-                        )
-                        .child(icon(DbxIcon::FilePlus, 14.0, theme.text_muted)),
-                );
+        let two_col = viewport_w >= 1024.0;
+        let quick = card()
+            .child(card_header(title_text("Quick Start").into_any_element()))
+            .child(quick_rows);
+        let main_grid = div()
+            .flex()
+            .min_w(px(0.0))
+            .gap(px(16.0))
+            .when(two_col, |el| {
+                // CSS grid items stretch: both cards share the row height.
+                el.flex_row()
+                    .items_stretch()
+                    .child(quick.flex_basis(px(0.0)).flex_grow(1.2))
+                    .child(shortcuts.flex_basis(px(0.0)).flex_grow(0.8))
+            })
+            .when(!two_col, |el| el.flex_col());
+
+        // Query History = ranked SQL Library files (`rankSavedSqlHistory(..., { limit: 6 })`).
+        let items = &self.library_items;
+        let mut history_rows = div().flex().flex_col();
+        for (idx, item) in items.iter().enumerate() {
+            let id = item.id.clone();
+            let mut meta = vec![item.connection_name.clone()];
+            if let Some(db) = item.database.as_ref().filter(|d| !d.is_empty()) {
+                meta.push(db.clone());
             }
-        } else if !self.history.is_empty() {
-            let count = self.history.len().min(5);
-            for (idx, entry) in self.history.iter().take(5).enumerate() {
-                let sql_clone = entry.sql.clone();
-                let preview: String = entry.sql.replace('\n', " ").chars().take(88).collect();
-                history_rows = history_rows.child(
-                    h_flex()
-                        .id(("welcome-hist-row", idx))
-                        .w_full()
-                        .px(px(16.0))
-                        .py(px(9.0))
-                        .gap(px(10.0))
-                        .when(idx + 1 < count, |el| {
-                            el.border_b_1().border_color(theme.border_subtle)
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(WelcomeEvent::LoadHistorySql {
-                                title: "History Query".to_string(),
-                                sql: sql_clone.clone(),
-                            });
-                        }))
-                        .child(icon(DbxIcon::History, 13.0, theme.text_muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_xs()
-                                .font_family("Menlo")
-                                .text_color(theme.text_primary)
-                                .truncate()
-                                .child(preview),
-                        )
-                        .child(badge(format!("{} ms", entry.execution_time_ms), &theme)),
-                );
+            if let Some(folder) = item.folder_name.as_ref().filter(|f| !f.is_empty()) {
+                meta.push(folder.clone());
             }
-        } else {
+            if item.open_count > 0 {
+                meta.push(format!("Opened {} times", item.open_count));
+            }
+            history_rows = history_rows.child(
+                div()
+                    .id(("welcome-saved-row", idx))
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap(px(12.0))
+                    .overflow_hidden()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .when(idx + 1 < items.len(), |el| el.border_b_1().border_color(v1.border))
+                    .hover(move |s| s.bg(with_alpha(v1.muted, 0.4)))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(WelcomeEvent::OpenSavedSql(id.clone()));
+                    }))
+                    .child(div().flex_shrink_0().child(lucide(HISTORY_ICON, 16.0, muted)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(muted)
+                                    .child(meta.join(" · ")),
+                            ),
+                    )
+                    .child(div().flex_shrink_0().child(lucide("file-plus-corner", 16.0, muted))),
+            );
+        }
+        if items.is_empty() {
             history_rows = history_rows.child(
                 div()
                     .px(px(16.0))
-                    .py(px(28.0))
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child("No SQL history records yet"),
+                    .py(px(32.0))
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .text_color(muted)
+                    .child("No SQL Library records yet"),
             );
         }
+        let history = card()
+            .child(card_header(
+                div()
+                    .flex()
+                    .flex_row()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_shrink_0().child(lucide(HISTORY_ICON, 16.0, fg)))
+                    .child(title_text("Query History"))
+                    .into_any_element(),
+            ))
+            .child(history_rows);
 
-        v_flex()
+        div()
             .id("welcome-dashboard-scroll")
             .size_full()
             .overflow_y_scroll()
-            .bg(theme.bg_surface)
-            .items_center()
+            .overflow_x_hidden()
+            .bg(v1.background)
             .child(
-                v_flex()
+                // `welcome-content mx-auto flex min-h-full max-w-[64rem] flex-col justify-center gap-6 px-8 py-10`
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .min_h_full()
                     .w_full()
-                    .max_w(px(960.0))
+                    .max_w(px(1024.0))
+                    .mx_auto()
+                    .gap(px(24.0))
                     .px(px(32.0))
-                    .py(px(36.0))
-                    .gap(px(20.0))
-                    // Row 1: 3 KPI Stat Cards (exact V1 layout)
+                    .py(px(40.0))
+                    .child(stats)
+                    .child(main_grid)
+                    .child(history)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap(px(12.0))
-                            .child(stat_card(
-                                "Connections",
-                                total_conns.to_string(),
-                                DbxIcon::Database,
-                            ))
-                            .child(stat_card(
-                                "Connected",
-                                connected_count.to_string(),
-                                DbxIcon::Shield,
-                            ))
-                            .child(stat_card(
-                                "Database Types",
-                                db_types_count.to_string(),
-                                DbxIcon::Sparkles,
-                            )),
-                    )
-                    // Row 2: 2-Column Grid — Quick Start (1.2fr) + Shortcuts (0.8fr)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap(px(16.0))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .rounded(theme.r_lg())
-                                    .bg(theme.bg_surface)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .overflow_hidden()
-                                    .child(
-                                        h_flex()
-                                            .px(px(16.0))
-                                            .py(px(12.0))
-                                            .justify_between()
-                                            .border_b_1()
-                                            .border_color(theme.border)
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.text_primary)
-                                                    .child("Quick Start"),
-                                            ),
-                                    )
-                                    .child(quick_conn_rows),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(340.0))
-                                    .flex_shrink_0()
-                                    .rounded(theme.r_lg())
-                                    .bg(theme.bg_surface)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .overflow_hidden()
-                                    .child(
-                                        h_flex()
-                                            .px(px(16.0))
-                                            .py(px(12.0))
-                                            .border_b_1()
-                                            .border_color(theme.border)
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.text_primary)
-                                                    .child("Shortcuts"),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .p(px(8.0))
-                                            .gap(px(2.0))
-                                            .child(
-                                                shortcut_row(
-                                                    "welcome-new-conn",
-                                                    DbxIcon::Plus,
-                                                    "New Connection",
-                                                )
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(WelcomeEvent::NewConnection);
-                                                })),
-                                            )
-                                            .child(
-                                                shortcut_row(
-                                                    "welcome-new-query",
-                                                    DbxIcon::FilePlus,
-                                                    "New Query",
-                                                )
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(WelcomeEvent::NewQuery);
-                                                })),
-                                            )
-                                            .child(
-                                                shortcut_row(
-                                                    "welcome-history",
-                                                    DbxIcon::History,
-                                                    "History",
-                                                )
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(WelcomeEvent::OpenHistory);
-                                                })),
-                                            )
-                                            .child(
-                                                shortcut_row(
-                                                    "welcome-import",
-                                                    DbxIcon::Download,
-                                                    "Import Connections",
-                                                )
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(WelcomeEvent::OpenTransfer);
-                                                })),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .mt(px(8.0))
-                                                    .px(px(12.0))
-                                                    .py(px(10.0))
-                                                    .gap(px(6.0))
-                                                    .items_start()
-                                                    .rounded(theme.r_md())
-                                                    .bg(theme.bg_header)
-                                                    .child(icon(DbxIcon::Search, 12.0, theme.text_muted))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .text_xs()
-                                                            .text_color(theme.text_muted)
-                                                            .child("You can also expand connections on the left and right-click databases or tables for more actions."),
-                                                    ),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // Row 3: Full-Width Query History Card (exact V1 layout)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .rounded(theme.r_lg())
-                            .bg(theme.bg_surface)
-                            .border_1()
-                            .border_color(theme.border)
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .px(px(16.0))
-                                    .py(px(12.0))
-                                    .gap(px(8.0))
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .child(icon(DbxIcon::History, 14.0, theme.text_secondary))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.text_primary)
-                                            .child("Query History"),
-                                    ),
-                            )
-                            .child(history_rows),
-                    )
-                    // Subtle Centered Footer (exact V1 layout)
-                    .child(
-                        h_flex()
-                            .w_full()
+                        div()
+                            .mt(px(8.0))
+                            .flex()
                             .justify_center()
-                            .pt(px(4.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child("DBX v0.6.75 (Local-Only)"),
-                            ),
+                            .text_size(px(11.0))
+                            .text_color(with_alpha(muted, 0.6))
+                            .child(format!("DBX v{APP_VERSION} (Local-Only)")),
                     ),
             )
     }
 }
 
+const MAX_RECENT_CONNECTIONS: usize = 5;
+const APP_VERSION: &str = "0.6.75";
+/// lucide `History` (V1 alias set resolves it to `rotate-ccw-clock`).
+const HISTORY_ICON: &str = "rotate-ccw-clock";
+const REDACTED_HOST_SEGMENT: &str = "***";
+const REDACTED_PORT: &str = "****";
+
+fn parse_hex(s: &str) -> Option<Rgba> {
+    let t = s.trim().trim_start_matches('#');
+    if t.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(t, 16).ok().map(rgb)
+}
+
+fn is_local_file(conn: &ConnectionConfig) -> bool {
+    dbx_types::database_manifest::entry(&conn.db_type).is_some_and(|e| e.local_file)
+}
+
+/// `connectionDriverLabel`.
+fn driver_label(conn: &ConnectionConfig) -> String {
+    conn.driver_label
+        .clone()
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| conn.db_type.as_str().to_uppercase())
+}
+
+fn redact_single_host(host: &str) -> String {
+    let unwrapped = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let sep = if unwrapped.contains(':') { ':' } else { '.' };
+    let segs: Vec<&str> = unwrapped.split(sep).filter(|s| !s.is_empty()).collect();
+    let sep_s = sep.to_string();
+    match segs.len() {
+        n if n >= 3 => {
+            let mut parts = vec![segs[0].to_string()];
+            parts.extend(std::iter::repeat_n(REDACTED_HOST_SEGMENT.to_string(), n - 2));
+            parts.push(segs[n - 1].to_string());
+            parts.join(&sep_s)
+        }
+        2 => format!("{}{sep}{REDACTED_HOST_SEGMENT}", segs[0]),
+        _ => REDACTED_HOST_SEGMENT.to_string(),
+    }
+}
+
+fn redact_host(host: &str) -> String {
+    let h = host.trim();
+    if h.is_empty() {
+        return String::new();
+    }
+    if h.contains(',') {
+        return h
+            .split(',')
+            .map(|part| {
+                let p = part.trim();
+                match p.rfind(':') {
+                    Some(i) if i > 0 => format!("{}:{REDACTED_PORT}", redact_single_host(&p[..i])),
+                    _ => redact_single_host(p),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    redact_single_host(h)
+}
+
+/// `connectionEndpointLabel` (local file databases only need this branch).
+fn endpoint_label(conn: &ConnectionConfig) -> String {
+    if !conn.host.is_empty() {
+        conn.host.clone()
+    } else if !conn.database.as_deref().unwrap_or_default().is_empty() {
+        conn.database.clone().unwrap_or_default()
+    } else {
+        "local".into()
+    }
+}
+
+/// `connectionRedactedEndpointLabel`.
+fn redacted_endpoint_label(conn: &ConnectionConfig) -> String {
+    if is_local_file(conn) {
+        return endpoint_label(conn);
+    }
+    let host = redact_host(&conn.host);
+    if !host.is_empty() && conn.port > 0 {
+        if host.contains(',') {
+            return host;
+        }
+        let host = if host.contains(':') { format!("[{host}]") } else { host };
+        return format!("{host}:{REDACTED_PORT}");
+    }
+    if !host.is_empty() {
+        host
+    } else {
+        conn.database.clone().unwrap_or_default()
+    }
+}
+
+/// `connectionRedactedOptionSubtitle`.
+fn redacted_option_subtitle(conn: &ConnectionConfig) -> String {
+    [driver_label(conn), redacted_endpoint_label(conn)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// `connectionRedactedNameLabel`: a name that is just the host is shown redacted.
+fn redacted_name_label(conn: &ConnectionConfig) -> String {
+    let name = conn.name.trim().to_string();
+    if name.is_empty() || is_local_file(conn) {
+        return name;
+    }
+    let host = conn.host.trim();
+    if host.is_empty() {
+        return name;
+    }
+    let unwrapped = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let mut names = vec![host.to_string(), unwrapped.to_string()];
+    if conn.port > 0 {
+        names.push(format!("{host}:{}", conn.port));
+        if unwrapped.contains(':') {
+            names.push(format!("[{unwrapped}]:{}", conn.port));
+        }
+    }
+    if names.contains(&name) { redacted_endpoint_label(conn) } else { name }
+}
+
 impl Render for WelcomeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.connections.is_empty() || self.welcome_page_mode.eq_ignore_ascii_case("intro") {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // V1: `welcomePageMode !== "workspace"` shows the intro; workspace mode always shows the
+        // dashboard (with "No connections" when empty).
+        if self.welcome_page_mode != "workspace" {
             self.render_intro_hero(cx).into_any_element()
         } else {
-            self.render_dashboard(cx).into_any_element()
+            let w = f32::from(window.viewport_size().width);
+            self.render_dashboard(w, cx).into_any_element()
         }
     }
 }

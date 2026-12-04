@@ -1,6 +1,13 @@
 use gpui::{Hsla, Pixels, Rgba, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
+use crate::v1_tokens::{V1Tokens, v1_tokens};
+
+/// Multiply a color's alpha (CSS `color-mix(in srgb, c N%, transparent)`).
+pub fn with_alpha(c: Rgba, a: f32) -> Rgba {
+    Rgba { a: c.a * a, ..c }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -208,11 +215,12 @@ impl CornerStyle {
         }
     }
 
-    pub fn radii(self) -> (f32, f32, f32) {
+    /// `(sm, md, lg, xl)` exactly as `:root[data-corner-style]` in V1 `globals.css`/`tokens.css`.
+    pub fn radii(self) -> (f32, f32, f32, f32) {
         match self {
-            Self::None => (0.0, 0.0, 0.0),
-            Self::Small => (4.0, 6.0, 6.0),
-            Self::Large => (6.0, 10.0, 14.0),
+            Self::None => (0.0, 0.0, 0.0, 0.0),
+            Self::Small => (4.0, 4.0, 6.0, 6.0),
+            Self::Large => (6.0, 6.0, 10.0, 14.0),
         }
     }
 }
@@ -518,7 +526,11 @@ pub struct DbxTheme {
     pub radius_sm: f32,
     pub radius_md: f32,
     pub radius_lg: f32,
+    pub radius_xl: f32,
     pub ui_scale: f32,
+
+    /// Raw V1 CSS tokens for the active palette (`--background`, `--dbx-chrome`, ...).
+    pub v1: V1Tokens,
 
     // Chrome & Surfaces
     pub bg_gutter: Rgba,
@@ -568,9 +580,63 @@ pub struct DbxTheme {
     pub sql_type: Rgba,
     pub sql_identifier: Rgba,
     pub sql_operator: Rgba,
+    /// Editor surface colors of the resolved CodeMirror theme (`@uiw/codemirror-themes`
+    /// `settings`), plus whether the theme bolds keywords.
+    pub editor: EditorChrome,
 
     // 9 Data Grid Type Colors
     pub grid_types: DataGridTypeColors,
+}
+
+/// CodeMirror theme `settings` (background, gutter, `lineHighlight`, selection, caret).
+#[derive(Clone, Copy, Debug)]
+pub struct EditorChrome {
+    pub background: Rgba,
+    pub foreground: Rgba,
+    pub gutter_background: Rgba,
+    pub gutter_foreground: Rgba,
+    pub gutter_active_foreground: Rgba,
+    pub line_highlight: Rgba,
+    pub selection: Rgba,
+    pub caret: Rgba,
+    pub keyword_bold: bool,
+}
+
+impl EditorChrome {
+    /// A chrome derived from the app tokens, for themes without explicit settings.
+    fn from_tokens(v: &V1Tokens, dark: bool) -> Self {
+        Self {
+            background: v.background,
+            foreground: v.foreground,
+            gutter_background: v.background,
+            gutter_foreground: with_alpha(v.muted_foreground, 0.8),
+            gutter_active_foreground: v.foreground,
+            line_highlight: if dark { rgba(0xffffff0f) } else { rgba(0x0000000a) },
+            selection: with_alpha(v.primary, if dark { 0.35 } else { 0.22 }),
+            caret: if dark { rgb(0xffffff) } else { rgb(0x000000) },
+            keyword_bold: false,
+        }
+    }
+}
+
+/// V1 `resolveEditorTheme`: the "app" editor theme follows the UI palette.
+pub fn resolve_app_editor_theme(palette: UiPalette, dark: bool) -> EditorThemeId {
+    match (palette, dark) {
+        (UiPalette::Vscode, true) => EditorThemeId::VscodeDark,
+        (UiPalette::Vscode, false) => EditorThemeId::VscodeLight,
+        (UiPalette::Idea, true) => EditorThemeId::IdeaDark,
+        (UiPalette::Idea, false) => EditorThemeId::IdeaLight,
+        (UiPalette::Xcode, true) => EditorThemeId::XcodeDark,
+        (UiPalette::Xcode, false) => EditorThemeId::Xcode,
+        (UiPalette::Jetbrains, true) => EditorThemeId::JetbrainsDark,
+        (UiPalette::Jetbrains, false) => EditorThemeId::JetbrainsLight,
+        (UiPalette::Cursor, true) => EditorThemeId::CursorDark,
+        (UiPalette::Cursor, false) => EditorThemeId::CursorLight,
+        (UiPalette::Claude, true) => EditorThemeId::ClaudeDark,
+        (UiPalette::Claude, false) => EditorThemeId::ClaudeLight,
+        (_, true) => EditorThemeId::OneDark,
+        (_, false) => EditorThemeId::VscodeLight,
+    }
 }
 
 impl DbxTheme {
@@ -584,6 +650,10 @@ impl DbxTheme {
 
     pub fn r_lg(&self) -> Pixels {
         px(self.radius_lg)
+    }
+
+    pub fn r_xl(&self) -> Pixels {
+        px(self.radius_xl)
     }
 
     pub fn scaled(&self, base_px: f32) -> Pixels {
@@ -639,260 +709,93 @@ impl DbxTheme {
         t.corner_style = corner_style;
         t.layout_mode = layout_mode;
         t.editor_theme = editor_theme;
-        let (r_sm, r_md, r_lg) = corner_style.radii();
+        let (r_sm, r_md, r_lg, r_xl) = corner_style.radii();
         t.radius_sm = r_sm;
         t.radius_md = r_md;
         t.radius_lg = r_lg;
+        t.radius_xl = r_xl;
         t.ui_scale = (ui_scale_pct.clamp(75, 175) as f32) / 100.0;
 
         t.apply_ui_palette(palette, dark);
-        t.apply_editor_theme(editor_theme, dark);
+        let resolved = if editor_theme == EditorThemeId::App {
+            resolve_app_editor_theme(palette, dark)
+        } else {
+            editor_theme
+        };
+        t.apply_editor_theme(resolved, dark);
         t
     }
 
-    fn apply_ui_palette(&mut self, palette: UiPalette, dark: bool) {
-        match (palette, dark) {
-            (UiPalette::Pearl, _) => {}
-            (UiPalette::Mist, false) => {
-                self.bg_app = rgb(0xfafbfd);
-                self.bg_sidebar = rgb(0xeff2f6);
-                self.bg_gutter = rgb(0xe5eaf1);
-                self.bg_header = rgb(0xeceff5);
-                self.bg_elevated = rgb(0xedf1f6);
-                self.bg_hover = rgb(0xe2e9f2);
-                self.border = rgb(0xd0d7e0);
-                self.accent = rgb(0x2e5fa6);
-                self.accent_hover = rgb(0x244c87);
-                self.border_focus = rgb(0x6e809a);
-            }
-            (UiPalette::Mist, true) => {
-                self.bg_app = rgb(0x1f2125);
-                self.bg_editor = rgb(0x212429);
-                self.bg_sidebar = rgb(0x22252a);
-                self.bg_gutter = rgb(0x1b1e22);
-                self.bg_header = rgb(0x272b31);
-                self.bg_surface = rgb(0x26292e);
-                self.bg_hover = rgb(0x373c45);
-                self.accent = rgb(0x9db1cd);
-                self.accent_hover = rgb(0xb3c4dc);
-                self.border_focus = rgb(0x8a94a4);
-            }
-            (UiPalette::Graphite, false) => {
-                self.bg_app = rgb(0xf9fafc);
-                self.bg_sidebar = rgb(0xebeef3);
-                self.bg_gutter = rgb(0xe0e5ed);
-                self.bg_header = rgb(0xe8ecf2);
-                self.bg_hover = rgb(0xe2e6ec);
-                self.border = rgb(0xd2d7e0);
-                self.accent = rgb(0x48505d);
-                self.accent_hover = rgb(0x373e49);
-                self.border_focus = rgb(0x747d8b);
-            }
-            (UiPalette::Graphite, true) => {
-                self.bg_app = rgb(0x1e2024);
-                self.bg_editor = rgb(0x202227);
-                self.bg_sidebar = rgb(0x212328);
-                self.bg_gutter = rgb(0x1b1d21);
-                self.bg_header = rgb(0x26292f);
-                self.bg_hover = rgb(0x373a42);
-                self.accent = rgb(0xaeb5c0);
-                self.accent_hover = rgb(0xc4cad4);
-                self.border_focus = rgb(0x8a919e);
-            }
-            (UiPalette::Cobalt, false) => {
-                self.bg_app = rgb(0xf7fafd);
-                self.bg_sidebar = rgb(0xe8eff8);
-                self.bg_gutter = rgb(0xdae5f3);
-                self.bg_header = rgb(0xe4ecf7);
-                self.bg_hover = rgb(0xd8e5f6);
-                self.border = rgb(0xc8d4e5);
-                self.accent = rgb(0x2b63b7);
-                self.accent_hover = rgb(0x214e94);
-                self.border_focus = rgb(0x5577a5);
-            }
-            (UiPalette::Cobalt, true) => {
-                self.bg_app = rgb(0x191f2a);
-                self.bg_editor = rgb(0x1b222e);
-                self.bg_sidebar = rgb(0x1c2330);
-                self.bg_gutter = rgb(0x161c26);
-                self.bg_header = rgb(0x202836);
-                self.bg_hover = rgb(0x313e52);
-                self.accent = rgb(0x89addf);
-                self.accent_hover = rgb(0xa2c0ea);
-                self.border_focus = rgb(0x859ab8);
-            }
-            (UiPalette::Sage, false) => {
-                self.bg_app = rgb(0xf8faf8);
-                self.bg_sidebar = rgb(0xebf2ee);
-                self.bg_gutter = rgb(0xdde9e3);
-                self.bg_header = rgb(0xe7efeb);
-                self.bg_hover = rgb(0xdbeae3);
-                self.border = rgb(0xcbd9d3);
-                self.accent = rgb(0x3a7b6a);
-                self.accent_hover = rgb(0x2d6254);
-                self.border_focus = rgb(0x588777);
-            }
-            (UiPalette::Sage, true) => {
-                self.bg_app = rgb(0x1b2321);
-                self.bg_editor = rgb(0x1d2623);
-                self.bg_sidebar = rgb(0x1e2724);
-                self.bg_gutter = rgb(0x181f1d);
-                self.bg_header = rgb(0x222d29);
-                self.bg_hover = rgb(0x32413c);
-                self.accent = rgb(0x8ab8a9);
-                self.accent_hover = rgb(0xa2cbbd);
-                self.border_focus = rgb(0x849f95);
-            }
-            (UiPalette::Amber, false) => {
-                self.bg_app = rgb(0xfffcf2);
-                self.bg_sidebar = rgb(0xf7eed5);
-                self.bg_gutter = rgb(0xebdbb5);
-                self.bg_header = rgb(0xf4e9cb);
-                self.bg_hover = rgb(0xefdbae);
-                self.border = rgb(0xe0cfa8);
-                self.accent = rgb(0x955f1c);
-                self.accent_hover = rgb(0x784c15);
-                self.border_focus = rgb(0xa6772f);
-            }
-            (UiPalette::Amber, true) => {
-                self.bg_app = rgb(0x25221b);
-                self.bg_editor = rgb(0x27241c);
-                self.bg_sidebar = rgb(0x29251d);
-                self.bg_gutter = rgb(0x201d17);
-                self.bg_header = rgb(0x302b21);
-                self.bg_hover = rgb(0x473d2b);
-                self.accent = rgb(0xd5a94b);
-                self.accent_hover = rgb(0xe1bc6b);
-                self.border_focus = rgb(0xb99754);
-            }
-            (UiPalette::Blush, false) => {
-                self.bg_app = rgb(0xfff8fb);
-                self.bg_sidebar = rgb(0xf6e8ef);
-                self.bg_gutter = rgb(0xefd5e2);
-                self.bg_header = rgb(0xf4e2eb);
-                self.bg_hover = rgb(0xefd5e2);
-                self.border = rgb(0xe2cad6);
-                self.accent = rgb(0xb8567b);
-                self.accent_hover = rgb(0x9a4263);
-                self.border_focus = rgb(0xbc6f8d);
-            }
-            (UiPalette::Blush, true) => {
-                self.bg_app = rgb(0x261d22);
-                self.bg_editor = rgb(0x281f24);
-                self.bg_sidebar = rgb(0x2c2227);
-                self.bg_gutter = rgb(0x20181c);
-                self.bg_header = rgb(0x34282e);
-                self.bg_hover = rgb(0x493740);
-                self.accent = rgb(0xdf8aa8);
-                self.accent_hover = rgb(0xe9a3bc);
-                self.border_focus = rgb(0xc27792);
-            }
-            (UiPalette::Vscode, false) => {
-                self.bg_sidebar = rgb(0xf3f3f3);
-                self.bg_gutter = rgb(0xdddddd);
-                self.accent = rgb(0x007acc);
-                self.accent_hover = rgb(0x005fa3);
-                self.border_focus = rgb(0x007acc);
-            }
-            (UiPalette::Vscode, true) => {
-                self.bg_app = rgb(0x1e1e1e);
-                self.bg_editor = rgb(0x1e1e1e);
-                self.bg_sidebar = rgb(0x252526);
-                self.bg_header = rgb(0x2d2d2d);
-                self.accent = rgb(0x3794ff);
-                self.accent_hover = rgb(0x5aa8ff);
-                self.border_focus = rgb(0x007fd4);
-            }
-            (UiPalette::Idea, false) => {
-                self.bg_sidebar = rgb(0xf2f2f2);
-                self.accent = rgb(0x3574f0);
-                self.accent_hover = rgb(0x265fd4);
-                self.border_focus = rgb(0x3574f0);
-            }
-            (UiPalette::Idea, true) => {
-                self.bg_app = rgb(0x2b2b2b);
-                self.bg_editor = rgb(0x2b2b2b);
-                self.bg_sidebar = rgb(0x3c3f41);
-                self.bg_header = rgb(0x3c3f41);
-                self.accent = rgb(0x548af7);
-                self.accent_hover = rgb(0x6e9df9);
-                self.border_focus = rgb(0x548af7);
-            }
-            (UiPalette::Xcode, false) => {
-                self.bg_sidebar = rgb(0xf5f5f7);
-                self.accent = rgb(0x007aff);
-                self.accent_hover = rgb(0x0062cc);
-                self.border_focus = rgb(0x007aff);
-            }
-            (UiPalette::Xcode, true) => {
-                self.bg_app = rgb(0x1f1f24);
-                self.bg_editor = rgb(0x1f1f24);
-                self.bg_sidebar = rgb(0x26262c);
-                self.accent = rgb(0x0a84ff);
-                self.accent_hover = rgb(0x3a9cff);
-                self.border_focus = rgb(0x0a84ff);
-            }
-            (UiPalette::Jetbrains, false) => {
-                self.bg_sidebar = rgb(0xf7f8fa);
-                self.accent = rgb(0x3574f0);
-                self.accent_hover = rgb(0x255fd4);
-                self.border_focus = rgb(0x3574f0);
-            }
-            (UiPalette::Jetbrains, true) => {
-                self.bg_app = rgb(0x1e1f22);
-                self.bg_editor = rgb(0x1e1f22);
-                self.bg_sidebar = rgb(0x2b2d30);
-                self.bg_header = rgb(0x2b2d30);
-                self.accent = rgb(0x548af7);
-                self.accent_hover = rgb(0x6e9df9);
-                self.border_focus = rgb(0x548af7);
-            }
-            (UiPalette::Cursor, false) => {
-                self.bg_sidebar = rgb(0xf7f7f8);
-                self.accent = rgb(0x7c3aed);
-                self.accent_hover = rgb(0x6d28d9);
-                self.border_focus = rgb(0x7c3aed);
-            }
-            (UiPalette::Cursor, true) => {
-                self.bg_app = rgb(0x18181b);
-                self.bg_editor = rgb(0x18181b);
-                self.bg_sidebar = rgb(0x1e1e22);
-                self.accent = rgb(0x8b5cf6);
-                self.accent_hover = rgb(0xa78bfa);
-                self.border_focus = rgb(0x8b5cf6);
-            }
-            (UiPalette::Claude, false) => {
-                self.bg_app = rgb(0xfaf9f5);
-                self.bg_sidebar = rgb(0xf3f1ea);
-                self.bg_header = rgb(0xf0ede4);
-                self.border = rgb(0xe4dfd3);
-                self.accent = rgb(0xc96442);
-                self.accent_hover = rgb(0xb05334);
-                self.border_focus = rgb(0xc96442);
-            }
-            (UiPalette::Claude, true) => {
-                self.bg_app = rgb(0x262624);
-                self.bg_editor = rgb(0x262624);
-                self.bg_sidebar = rgb(0x1f1f1d);
-                self.bg_header = rgb(0x2c2b28);
-                self.accent = rgb(0xd97757);
-                self.accent_hover = rgb(0xe68c6e);
-                self.border_focus = rgb(0xd97757);
-            }
-            (UiPalette::Custom, false) => {
-                self.accent = rgb(0x4f46e5);
-                self.accent_hover = rgb(0x4338ca);
-                self.border_focus = rgb(0x4f46e5);
-            }
-            (UiPalette::Custom, true) => {
-                self.accent = rgb(0x818cf8);
-                self.accent_hover = rgb(0xa5b4fc);
-                self.border_focus = rgb(0x818cf8);
-            }
-        }
+    /// Apply the V1 CSS token set (generated from `tokens.css`/`globals.css`) and derive the
+    /// legacy GPUI surface fields from it so every view renders V1 colors.
+    pub fn apply_ui_palette(&mut self, palette: UiPalette, dark: bool) {
+        let v = v1_tokens(palette, dark);
+        self.v1 = v;
+        self.bg_app = v.background;
+        self.bg_surface = v.card;
+        self.bg_sidebar = v.sidebar;
+        self.bg_elevated = v.muted;
+        self.bg_editor = v.content;
+        self.bg_hover = v.accent;
+        self.bg_selected = with_alpha(v.primary, if dark { 0.18 } else { 0.10 });
+        self.bg_header = v.chrome;
+        self.bg_gutter = v.gutter;
+        self.bg_popover = v.popover;
+        self.bg_row_alt = with_alpha(v.muted, 0.5);
+        self.border = v.border;
+        self.border_subtle = with_alpha(v.border, 0.6);
+        self.border_focus = v.ring;
+        self.text_primary = v.foreground;
+        self.text_secondary = v.muted_foreground;
+        self.text_muted = with_alpha(v.muted_foreground, 0.7);
+        self.text_null = with_alpha(v.muted_foreground, 0.55);
+        self.primary_bg = v.primary;
+        self.primary_fg = v.primary_foreground;
+        // V1 has no separate brand accent: active indicators use `--primary`.
+        self.accent = v.primary;
+        self.accent_hover = with_alpha(v.primary, 0.9);
+        self.accent_soft = with_alpha(v.primary, 0.12).into();
+        self.success = v.success;
+        self.success_bg = with_alpha(v.success, if dark { 0.16 } else { 0.12 });
+        self.warning = v.warning;
+        self.warning_bg = with_alpha(v.warning, if dark { 0.16 } else { 0.14 });
+        self.danger = v.destructive;
+        self.danger_bg = with_alpha(v.destructive, 0.10);
+        self.info = v.info;
     }
 
     fn apply_editor_theme(&mut self, editor_theme: EditorThemeId, dark: bool) {
+        self.editor = EditorChrome::from_tokens(&self.v1, dark);
+        match editor_theme {
+            EditorThemeId::Xcode => {
+                // `@uiw/codemirror-theme-xcode` `defaultSettingsXcodeLight`.
+                self.editor = EditorChrome {
+                    background: rgb(0xffffff),
+                    foreground: rgb(0x3d3d3d),
+                    gutter_background: rgb(0xffffff),
+                    gutter_foreground: rgb(0xafafaf),
+                    gutter_active_foreground: rgb(0xafafaf),
+                    line_highlight: rgba(0xd5e6ff69),
+                    selection: rgb(0xbbdfff),
+                    caret: rgb(0x000000),
+                    keyword_bold: true,
+                };
+            }
+            EditorThemeId::XcodeDark => {
+                self.editor = EditorChrome {
+                    background: rgb(0x292a30),
+                    foreground: rgb(0xcecfd0),
+                    gutter_background: rgb(0x292a30),
+                    gutter_foreground: with_alpha(rgb(0xcecfd0), 0.5),
+                    gutter_active_foreground: rgb(0xcecfd0),
+                    line_highlight: rgba(0xffffff0f),
+                    selection: rgb(0x727377),
+                    caret: rgb(0xffffff),
+                    keyword_bold: true,
+                };
+            }
+            _ => {}
+        }
         match editor_theme {
             EditorThemeId::App | EditorThemeId::Custom => {}
             EditorThemeId::OneDark => {
@@ -968,13 +871,15 @@ impl DbxTheme {
                 self.sql_identifier = rgb(0xeeebff);
             }
             EditorThemeId::Xcode => {
-                self.sql_keyword = rgb(0xad3da4);
-                self.sql_function = rgb(0x3e8087);
-                self.sql_string = rgb(0xd12f1b);
-                self.sql_number = rgb(0x272ad8);
-                self.sql_comment = rgb(0x707f8c);
-                self.sql_type = rgb(0x4b21b0);
-                self.sql_identifier = rgb(0x0f68a0);
+                // `xcodeLightStyle`: numbers/operators/functions keep the foreground.
+                self.sql_keyword = rgb(0xaa0d91);
+                self.sql_function = rgb(0x3d3d3d);
+                self.sql_string = rgb(0xd23423);
+                self.sql_number = rgb(0x3d3d3d);
+                self.sql_comment = rgb(0x707f8d);
+                self.sql_type = rgb(0x522bb2);
+                self.sql_identifier = rgb(0x23575c);
+                self.sql_operator = rgb(0x3d3d3d);
             }
             EditorThemeId::XcodeDark => {
                 self.sql_keyword = rgb(0xfc5fa3);
@@ -1026,6 +931,19 @@ impl DbxTheme {
 
     /// Ported from `.dark` in `apps/desktop/src/styles/tokens.css`.
     pub fn dark() -> Self {
+        let mut t = Self::base_dark();
+        t.apply_ui_palette(UiPalette::Pearl, true);
+        t
+    }
+
+    /// Ported from `:root` in `apps/desktop/src/styles/tokens.css`.
+    pub fn light() -> Self {
+        let mut t = Self::base_light();
+        t.apply_ui_palette(UiPalette::Pearl, false);
+        t
+    }
+
+    fn base_dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
             is_dark: true,
@@ -1036,7 +954,9 @@ impl DbxTheme {
             radius_sm: 6.0,
             radius_md: 6.0,
             radius_lg: 10.0,
+            radius_xl: 14.0,
             ui_scale: 1.0,
+            v1: v1_tokens(UiPalette::Pearl, true),
             bg_gutter: rgb(0x171719),
             bg_app: rgb(0x131416),
             bg_surface: rgb(0x1b1b1e),
@@ -1085,12 +1005,12 @@ impl DbxTheme {
             sql_type: rgb(0xe5c07b),
             sql_identifier: rgb(0x56b6c2),
             sql_operator: rgb(0xabb2bf),
+            editor: EditorChrome::from_tokens(&v1_tokens(UiPalette::Pearl, true), true),
             grid_types: DataGridTypeColors::dark(),
         }
     }
 
-    /// Ported from `:root` in `apps/desktop/src/styles/tokens.css`.
-    pub fn light() -> Self {
+    fn base_light() -> Self {
         Self {
             mode: ThemeMode::Light,
             is_dark: false,
@@ -1101,7 +1021,9 @@ impl DbxTheme {
             radius_sm: 6.0,
             radius_md: 6.0,
             radius_lg: 10.0,
+            radius_xl: 14.0,
             ui_scale: 1.0,
+            v1: v1_tokens(UiPalette::Pearl, false),
             bg_gutter: rgb(0xf3f3f3),
             bg_app: rgb(0xffffff),
             bg_surface: rgb(0xffffff),
@@ -1150,6 +1072,7 @@ impl DbxTheme {
             sql_type: rgb(0x0f766e),
             sql_identifier: rgb(0x0369a1),
             sql_operator: rgb(0x525252),
+            editor: EditorChrome::from_tokens(&v1_tokens(UiPalette::Pearl, false), false),
             grid_types: DataGridTypeColors::light(),
         }
     }

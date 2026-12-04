@@ -29,6 +29,10 @@ pub struct TextFieldView {
     masked: bool,
     monospace: bool,
     height_px: f32,
+    bare: bool,
+    text_size_px: f32,
+    placeholder_color: Option<gpui::Rgba>,
+    font_family: Option<SharedString>,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
 }
@@ -59,13 +63,29 @@ impl TextFieldView {
             masked: false,
             monospace: false,
             height_px: 28.0,
+            bare: false,
+            text_size_px: 12.0,
+            placeholder_color: None,
+            font_family: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
     }
 
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     pub fn with_height(mut self, height_px: f32) -> Self {
         self.height_px = height_px.clamp(20.0, 44.0);
+        self
+    }
+
+    /// Render only the text (no border, background or padding): the caller supplies the
+    /// V1 input chrome, e.g. the sidebar search `h-6 pl-7 rounded border` box.
+    pub fn with_bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
         self
     }
 
@@ -78,6 +98,21 @@ impl TextFieldView {
 
     pub fn with_masked(mut self, masked: bool) -> Self {
         self.masked = masked;
+        self
+    }
+
+    pub fn with_text_size(mut self, size_px: f32) -> Self {
+        self.text_size_px = size_px;
+        self
+    }
+
+    pub fn with_placeholder_color(mut self, color: gpui::Rgba) -> Self {
+        self.placeholder_color = Some(color);
+        self
+    }
+
+    pub fn with_font_family(mut self, family: impl Into<SharedString>) -> Self {
+        self.font_family = Some(family.into());
         self
     }
 
@@ -420,10 +455,12 @@ impl Render for TextFieldView {
         let d_end = map_pos(sel.end);
         let d_cursor = map_pos(self.cursor);
 
+        let fs = self.text_size_px;
+        let placeholder_color = self.placeholder_color.unwrap_or(theme.text_muted);
         let content = if display_text.is_empty() && !is_focused {
             div()
-                .text_xs()
-                .text_color(theme.text_muted)
+                .text_size(px(fs))
+                .text_color(placeholder_color)
                 .child(self.placeholder.clone())
                 .into_any_element()
         } else if is_focused {
@@ -435,15 +472,15 @@ impl Render for TextFieldView {
                     .flex_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(div().text_xs().text_color(theme.text_primary).child(before))
+                    .child(div().text_size(px(fs)).text_color(theme.text_primary).child(before))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(fs))
                             .bg(theme.bg_selected)
                             .text_color(theme.text_primary)
                             .child(selected),
                     )
-                    .child(div().text_xs().text_color(theme.text_primary).child(after))
+                    .child(div().text_size(px(fs)).text_color(theme.text_primary).child(after))
                     .into_any_element()
             } else {
                 let before = display_text[..d_cursor].to_string();
@@ -452,15 +489,15 @@ impl Render for TextFieldView {
                     .flex_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(div().text_xs().text_color(theme.text_primary).child(before))
-                    .child(div().w(px(1.5)).h(px(14.0)).bg(theme.border_focus))
-                    .child(div().text_xs().text_color(theme.text_primary).child(after))
+                    .child(div().text_size(px(fs)).text_color(theme.text_primary).child(before))
+                    .child(div().w(px(1.5)).h(px(fs + 2.0)).bg(theme.border_focus))
+                    .child(div().text_size(px(fs)).text_color(theme.text_primary).child(after))
                     .when(display_text.is_empty(), |el| {
                         el.child(
                             div()
                                 .ml(px(2.0))
-                                .text_xs()
-                                .text_color(theme.text_muted)
+                                .text_size(px(fs))
+                                .text_color(placeholder_color)
                                 .child(self.placeholder.clone()),
                         )
                     })
@@ -468,7 +505,7 @@ impl Render for TextFieldView {
             }
         } else {
             div()
-                .text_xs()
+                .text_size(px(fs))
                 .text_color(theme.text_primary)
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -500,16 +537,19 @@ impl Render for TextFieldView {
             )
             .h(px(self.height_px))
             .w_full()
-            .px(px(8.0))
-            .rounded(theme.r_sm())
-            .bg(theme.bg_editor)
-            .border_1()
-            .border_color(if is_focused {
-                theme.border_focus
-            } else {
-                theme.border
+            .when(!self.bare, |el| {
+                el.px(px(8.0))
+                    .rounded(theme.r_sm())
+                    .bg(theme.bg_editor)
+                    .border_1()
+                    .border_color(if is_focused {
+                        theme.border_focus
+                    } else {
+                        theme.border
+                    })
             })
             .when(self.monospace, |el| el.font_family("Menlo"))
+            .when_some(self.font_family.clone(), |el, f| el.font_family(f))
             .overflow_hidden()
             .cursor_text()
             .child(content)

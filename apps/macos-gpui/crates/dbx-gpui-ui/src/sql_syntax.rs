@@ -337,7 +337,8 @@ fn highlight_line_with_state(
                     start..i,
                     HighlightStyle {
                         color: Some(theme.sql_keyword.into()),
-                        font_weight: Some(FontWeight::SEMIBOLD),
+                        // CodeMirror themes bold keywords only where the theme says so.
+                        font_weight: theme.editor.keyword_bold.then_some(FontWeight::BOLD),
                         ..Default::default()
                     },
                 ));

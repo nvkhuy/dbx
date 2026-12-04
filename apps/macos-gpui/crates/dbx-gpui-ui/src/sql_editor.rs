@@ -1072,6 +1072,85 @@ impl SqlEditorView {
         self.move_cursor(target_start + offset, keep_anchor);
     }
 
+    /// Trimmed byte ranges of the `;`-separated statements (delimiter included), skipping
+    /// delimiters inside quotes and comments.
+    fn statement_ranges(&self) -> Vec<Range<usize>> {
+        let bytes = self.text.as_bytes();
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        let push = |out: &mut Vec<Range<usize>>, from: usize, to: usize| {
+            let seg = &self.text[from..to];
+            let lead = seg.len() - seg.trim_start().len();
+            let trail = seg.len() - seg.trim_end().len();
+            if from + lead < to - trail {
+                out.push(from + lead..to - trail);
+            }
+        };
+        while i < bytes.len() {
+            match bytes[i] {
+                q @ (b'\'' | b'"' | b'`') => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                // PostgreSQL dollar quoting: `$$ ... $$` / `$tag$ ... $tag$`.
+                b'$' if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    let tag_ok = bytes.get(j) == Some(&b'$') && !bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+                    if tag_ok {
+                        let tag = &self.text[i..=j];
+                        match self.text[j + 1..].find(tag) {
+                            Some(close) => i = j + 1 + close + tag.len(),
+                            None => i = bytes.len(),
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                b';' => {
+                    push(&mut out, start, i + 1);
+                    i += 1;
+                    start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        push(&mut out, start.min(self.text.len()), self.text.len());
+        out
+    }
+
+    /// V1 current-statement frame target: the statement around the caret, else the
+    /// statements touching the caret's line.
+    fn current_statement_range(&self) -> Option<Range<usize>> {
+        let ranges = self.statement_ranges();
+        let cursor = self.cursor;
+        if let Some(r) = ranges.iter().find(|r| r.start <= cursor && cursor <= r.end) {
+            return Some(r.clone());
+        }
+        let line_start = self.text[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = self.text[cursor..].find('\n').map(|i| cursor + i).unwrap_or(self.text.len());
+        let touching: Vec<_> = ranges.iter().filter(|r| r.start <= line_end && r.end >= line_start).collect();
+        Some(touching.first()?.start..touching.last()?.end)
+    }
+
     fn statement_start_lines(&self) -> HashMap<usize, String> {
         let mut map = HashMap::new();
         let mut stmt_start_line: Option<usize> = None;
@@ -1523,13 +1602,65 @@ impl Render for SqlEditorView {
         let cursor = self.cursor;
         let mut active_line_idx = 0usize;
         let font_px = self.font_size_px;
-        let line_h = (font_px * 1.48).max(19.0);
-        let mut lines_container = v_flex().flex_1().py(px(6.0)).gap(px(1.0));
+        // V1 `.cm-content { line-height: 1.6 }`.
+        let line_h = font_px * 1.6;
+        let ed = theme.editor;
+        // CodeMirror gutters, left to right: run statement (28px), bookmarks (14px), line
+        // numbers (`padding: 0 8px 0 5px`, sized to the widest number) and folding (16px).
+        let char_w = {
+            let font_id = window.text_system().resolve_font(&gpui::font(self.font_family.clone()));
+            window
+                .text_system()
+                .advance(font_id, px(font_px), 'm')
+                .map(|size| f32::from(size.width))
+                .unwrap_or(font_px * 0.6)
+        };
+        let digits = lines.len().max(1).to_string().len() as f32;
+        let run_w = if self.show_run_gutter { 28.0 } else { 0.0 };
+        let ln_w = if self.show_line_numbers { 5.0 + digits * char_w + 8.0 } else { 0.0 };
+        let caret_only = sel.start == sel.end;
+        // `cm-db-currentStatementFrame`: one rectangle around the caret's statement,
+        // `FRAME_INSET_PX` (2px) outside the text, hidden while text is selected.
+        let statement_frame = caret_only.then(|| self.current_statement_range()).flatten().map(|range| {
+            let text = &self.text;
+            let first_line = text[..range.start].matches('\n').count();
+            let last_line = text[..range.end].matches('\n').count();
+            let mut min_col = usize::MAX;
+            let mut max_col = 0usize;
+            let mut offset = 0usize;
+            for (ix, line) in text.split('\n').enumerate() {
+                let (ls, le) = (offset, offset + line.len());
+                offset = le + 1;
+                if ix < first_line || ix > last_line {
+                    continue;
+                }
+                let from = range.start.max(ls);
+                let to = range.end.min(le);
+                let lead = line[from - ls..].len() - line[from - ls..].trim_start().len();
+                let c0 = line[..(from - ls + lead).min(line.len())].chars().count();
+                let c1 = line[..to - ls].chars().count();
+                if c1 > c0 || ix == first_line {
+                    min_col = min_col.min(c0);
+                    max_col = max_col.max(c1);
+                }
+            }
+            (first_line, last_line, min_col.min(max_col), max_col)
+        });
+        let gutter_w = run_w + 14.0 + ln_w + 16.0;
+        let marker = line_h.min(24.0);
+        let (run_fg, run_hover_fg) = if theme.is_dark {
+            (gpui::rgb(0x6ee7b7), gpui::rgb(0xa7f3d0))
+        } else {
+            (gpui::rgb(0x047857), gpui::rgb(0x065f46))
+        };
+        let mut lines_container = v_flex().w_full().flex_shrink_0();
 
         for (line_idx, segment, line_start) in lines {
             let line_end = line_start + segment.len();
-            let has_cursor = is_focused && cursor >= line_start && cursor <= line_end;
-            if has_cursor {
+            // `highlightActiveLine` marks the cursor line whether or not the editor is focused.
+            let is_active_line = caret_only && cursor >= line_start && cursor <= line_end;
+            let has_cursor = is_focused && is_active_line;
+            if is_active_line {
                 active_line_idx = line_idx;
             }
             let line_no = line_idx + 1;
@@ -1549,7 +1680,7 @@ impl Render for SqlEditorView {
                     spans.push((
                         s0..s1,
                         gpui::HighlightStyle {
-                            background_color: Some(theme.bg_selected.into()),
+                            background_color: Some(ed.selection.into()),
                             ..Default::default()
                         },
                     ));
@@ -1582,7 +1713,8 @@ impl Render for SqlEditorView {
                             .with_highlights(before_spans)
                             .into_any_element()
                     })
-                    .child(div().w(px(2.0)).h(px(font_px + 3.0)).bg(theme.border_focus))
+                    // `.cm-cursor { height: 1.6em; border-left-width: 2px; margin-left: -1px }`.
+                    .child(div().w(px(2.0)).ml(px(-1.0)).mr(px(-1.0)).h(px(line_h)).bg(ed.caret))
                     .child(if after.is_empty() {
                         div().into_any_element()
                     } else {
@@ -1605,13 +1737,114 @@ impl Render for SqlEditorView {
             };
 
             let seg_len = segment.len();
+            let line_number_color = if is_active_line { ed.gutter_active_foreground } else { ed.gutter_foreground };
+            let gutter = h_flex()
+                .flex_shrink_0()
+                .w(px(gutter_w))
+                .h_full()
+                .min_h(px(line_h))
+                .bg(ed.gutter_background)
+                .child(
+                    h_flex()
+                        .size_full()
+                        .when(is_active_line, |el| el.bg(ed.line_highlight))
+                        // 1. Run statement gutter (`.cm-run-statement-marker--active`).
+                        .when(self.show_run_gutter, |row| {
+                            row.child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(line_h))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .px(px(2.0))
+                                    .when_some(stmt_to_run, |el, stmt_sql| {
+                                        el.child(
+                                            div()
+                                                .id(("sql-run-gutter", line_idx))
+                                                .group("sql-run-marker")
+                                                .size(px(marker))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(theme.r_md())
+                                                .bg(gpui::rgba(0x10b9811a))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(gpui::rgba(0x10b98133)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_this, _ev, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.emit(SqlEditorEvent::RunStatement(stmt_sql.clone()));
+                                                    }),
+                                                )
+                                                .child(
+                                                    crate::lucide("play", (marker * 0.7).min(14.0), run_fg)
+                                                        .group_hover("sql-run-marker", move |s| s.text_color(run_hover_fg)),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
+                        // 2. Bookmark gutter.
+                        .child(
+                            div()
+                                .id(("sql-bm-gutter", line_idx))
+                                .w(px(14.0))
+                                .h(px(line_h))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_bookmark_on_line(line_no, cx);
+                                    }),
+                                )
+                                .when(is_bookmarked, |el| {
+                                    el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(theme.v1.primary))
+                                }),
+                        )
+                        // 3. Line numbers: right-aligned, `padding-right: 8px`.
+                        .when(self.show_line_numbers, |row| {
+                            row.child(
+                                div()
+                                    .id(("sql-ln-gutter", line_idx))
+                                    .w(px(ln_w))
+                                    .h(px(line_h))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_end()
+                                    .pr(px(8.0))
+                                    .cursor_pointer()
+                                    .text_color(line_number_color)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, window, cx| {
+                                            cx.stop_propagation();
+                                            window.focus(&this.focus_handle, cx);
+                                            this.anchor = line_start;
+                                            this.cursor = line_end.min(this.text.len());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("{line_no}")),
+                            )
+                        })
+                        // 4. Fold gutter.
+                        .child(div().w(px(16.0)).flex_shrink_0()),
+                );
             lines_container = lines_container.child(
                 h_flex()
                     .id(("sql-line", line_idx))
                     .w_full()
-                    .px(px(6.0))
-                    .gap(px(6.0))
-                    .when(has_cursor, |el| el.bg(theme.bg_hover))
+                    .items_start()
+                    .min_h(px(line_h))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -1637,85 +1870,18 @@ impl Render for SqlEditorView {
                             cx.notify();
                         }),
                     )
-                    // 1. Run Statement Gutter
-                    .when(self.show_run_gutter, |row| {
-                        row.child(if let Some(stmt_sql) = stmt_to_run {
-                            div()
-                                .id(("sql-run-gutter", line_idx))
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.0))
-                                .cursor_pointer()
-                                .hover({
-                                    let bg = theme.success_bg;
-                                    move |s| s.bg(bg)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |_this, _ev, _window, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(SqlEditorEvent::RunStatement(stmt_sql.clone()));
-                                    }),
-                                )
-                                .child(icon(DbxIcon::Play, 9.0, theme.success))
-                                .into_any_element()
-                        } else {
-                            div().w(px(14.0)).into_any_element()
-                        })
-                    })
-                    // 2. Bookmark Gutter
+                    .child(gutter)
+                    // `.cm-gutters:after` hairline, then `.cm-line { padding: 0 2px }`.
+                    .child(div().w(px(1.0)).flex_shrink_0())
                     .child(
-                        div()
-                            .id(("sql-bm-gutter", line_idx))
-                            .w(px(10.0))
-                            .h(px(14.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_bookmark_on_line(line_no, cx);
-                                }),
-                            )
-                            .when(is_bookmarked, |el| {
-                                el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(theme.accent))
-                            }),
-                    )
-                    // 3. Line Number Gutter
-                    .when(self.show_line_numbers, |row| {
-                        row.child(
-                            div()
-                                .id(("sql-ln-gutter", line_idx))
-                                .w(px(28.0))
-                                .flex()
-                                .justify_end()
-                                .text_xs()
-                                .cursor_pointer()
-                                .text_color(if has_cursor {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_muted
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, window, cx| {
-                                        cx.stop_propagation();
-                                        window.focus(&this.focus_handle, cx);
-                                        this.anchor = line_start;
-                                        this.cursor = line_end.min(this.text.len());
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(format!("{line_no}")),
-                        )
-                    })
-                    .child(line_content),
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(line_h))
+                            .px(px(2.0))
+                            .when(is_active_line, |el| el.bg(ed.line_highlight))
+                            .child(line_content),
+                    ),
             );
         }
 
@@ -1851,11 +2017,11 @@ impl Render for SqlEditorView {
         // Autocomplete popup
         let completion_popup = if self.completion_open && !self.completions.is_empty() && is_focused
         {
-            let top_px = ((active_line_idx + 1) as f32 * (line_h + 1.0) + 10.0).min(175.0);
+            let top_px = ((active_line_idx + 1) as f32 * line_h + 4.0).min(175.0);
             let mut list = v_flex()
                 .absolute()
                 .top(px(top_px))
-                .left(px(64.0))
+                .left(px(gutter_w + 3.0))
                 .w(px(340.0))
                 .p(px(4.0))
                 .rounded(theme.r_md())
@@ -1940,19 +2106,54 @@ impl Render for SqlEditorView {
                 }),
             )
             .size_full()
-            .bg(theme.bg_editor)
-            .border_1()
-            .border_color(if is_focused {
-                theme.border_focus
-            } else {
-                theme.border_subtle
-            })
+            .bg(ed.background)
             .font_family(self.font_family.clone())
             .text_size(px(font_px))
-            .text_color(theme.text_primary)
-            .overflow_y_scroll()
+            .line_height(px(line_h))
+            .text_color(ed.foreground)
             .cursor_text()
-            .child(lines_container)
+            // Gutter column background and its `rgba(148,163,184,.38)` hairline span the full
+            // editor height, below the last line too.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(gutter_w))
+                    .bg(ed.gutter_background),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(gutter_w))
+                    .w(px(1.0))
+                    .bg(gpui::rgba(0x94a3b861)),
+            )
+            .child(
+                div()
+                    .id("dbx-sql-editor-scroll")
+                    .relative()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(lines_container)
+                    .when_some(statement_frame, |el, (l0, l1, c0, c1)| {
+                        let content_x = gutter_w + 1.0 + 2.0;
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(content_x + c0 as f32 * char_w - 2.0))
+                                .top(px(l0 as f32 * line_h + 1.0))
+                                .w(px((c1 - c0) as f32 * char_w + 4.0))
+                                .h(px((l1 - l0 + 1) as f32 * line_h - 2.0))
+                                .border_1()
+                                .border_color(gpui::rgba(0x22c55ebf))
+                                .rounded(px(2.0)),
+                        )
+                    }),
+            )
             .children(find_bar)
             .children(goto_bar)
             .children(completion_popup)

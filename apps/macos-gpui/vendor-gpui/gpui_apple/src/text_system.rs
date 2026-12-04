@@ -226,7 +226,7 @@ impl PlatformTextSystem for AppleTextSystem {
         // When font smoothing is enabled, CoreGraphics thickens glyph strokes by an amount that
         // depends on the foreground color's luminance. We replicate the logic used by CoreGraphics
         // to select between the different levels of dilation.
-        if !font_smoothing_allowed_by_user() {
+        if gpui::webkit_antialiased_text() || !font_smoothing_allowed_by_user() {
             return 0;
         }
         let rgba: Rgba = color.into();

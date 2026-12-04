@@ -15,6 +15,7 @@ mod right_dock;
 mod settings_view;
 mod structure_view;
 mod transfer_view;
+mod v1_settings;
 mod welcome_view;
 mod workspace;
 
@@ -59,6 +60,8 @@ fn main() {
         .block_on(init_dbx_core(&data_dir))
         .expect("Failed to initialize dbx-core AppState");
 
+    let v1_settings = runtime.block_on(v1_settings::load_v1_shared_settings(&state));
+
     // Keep the Tokio runtime alive for the full lifetime of the GPUI application.
     let _runtime = Box::leak(Box::new(runtime));
 
@@ -71,6 +74,10 @@ fn main() {
                 data_dir: data_dir.clone(),
             });
 
+            cx.set_global(v1_settings::V1SettingsGlobal(v1_settings.clone()));
+
+            dbx_gpui_ui::fonts::register_bundled_fonts(cx);
+            gpui::set_webkit_antialiased_text(v1_settings.editor.font_smoothing);
             install_macos_menus(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
@@ -80,7 +87,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: None,
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.0), px(18.0))),
+                    traffic_light_position: Some(point(px(16.0), px(15.5))),
                 }),
                 ..Default::default()
             };

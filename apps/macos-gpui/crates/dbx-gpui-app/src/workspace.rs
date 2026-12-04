@@ -6,14 +6,14 @@ use dbx_gpui_grid::{DataGridEvent, DataGridView, EditableTableContext};
 use dbx_gpui_ui::{
     AccentPalette, ContextMenuItem, ContextMenuState, CornerStyle, DbxIcon, DbxTheme,
     EditorThemeId, LayoutMode, SqlEditorEvent, SqlEditorView, TextFieldEvent, TextFieldView,
-    ThemeMode, UiPalette, badge, danger_button, db_logo, h_flex, icon, primary_button, prod_badge,
-    readonly_badge, render_context_menu, toolbar_button, v_flex,
+    ThemeMode, UiPalette, badge, danger_button, h_flex, icon, primary_button,
+    render_context_menu, toolbar_button, v_flex,
 };
 use dbx_types::types::{ColumnInfo, DatabaseInfo, TableInfo};
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Subscription, Task,
-    Window, WindowControlArea, div, prelude::*, px, rgb,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Subscription, Task,
+    Window, div, prelude::*, px, relative, rgb,
 };
 use gpui_tokio::Tokio;
 use tokio_util::sync::CancellationToken;
@@ -31,7 +31,7 @@ use crate::core_bridge::{
     execute_sql, extract_sql_parameters, extract_statement_at_cursor, is_mq_rabbitmq_config,
     load_connection_groups, load_connection_groups_from_storage, load_database_tables,
     load_exact_row_count, load_gpui_prefs, load_recent_history, load_saved_connections,
-    load_saved_sql_files, load_settings_bundle, load_table_columns, load_table_structure,
+    load_saved_sql_files, load_table_columns, load_table_structure,
     load_tables_for_schema, record_query_history, rollback_manual_transaction,
     save_connection_groups, save_connection_groups_to_storage, save_gpui_prefs, save_sql_snippet,
     sql_dialect_for_config, substitute_sql_parameters, unlock_connection_writes,
@@ -52,6 +52,25 @@ use crate::structure_view::{StructureViewEvent, TableStructureView};
 use crate::transfer_view::{DataTransferView, TransferSubTab};
 use crate::welcome_view::{WelcomeEvent, WelcomeView};
 
+#[path = "workspace/toolbar.rs"]
+mod toolbar;
+#[path = "workspace/sidebar.rs"]
+mod sidebar;
+#[path = "workspace/restore.rs"]
+mod restore;
+#[path = "workspace/tabbar.rs"]
+mod tabbar;
+#[path = "workspace/table_header.rs"]
+mod table_header;
+#[path = "workspace/welcome_data.rs"]
+mod welcome_data;
+#[path = "workspace/editor_toolbar.rs"]
+mod editor_toolbar;
+#[path = "workspace/result_toolbar.rs"]
+mod result_toolbar;
+mod result_views;
+use crate::v1_settings::{V1SettingsGlobal, save_v1_appearance, save_v1_editor_settings};
+
 #[derive(Clone, Copy, Debug)]
 enum DragState {
     Sidebar { start_x: f32, start_width: f32 },
@@ -61,6 +80,8 @@ enum DragState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BottomPaneMode {
     DataGrid,
+    Summary,
+    Messages,
     Chart,
     StructureDdl,
     ExplainPlan,
@@ -82,6 +103,8 @@ enum ContextMenuTarget {
     Schema(String),
     TablesGroup,
     Table(String),
+    /// A node of the V1 sidebar tree (by node id).
+    TreeNode(String),
     Editor,
 }
 
@@ -124,6 +147,8 @@ enum TabContent {
         table_name: String,
         query_sql: String,
         mode: TableTabMode,
+        /// Column count from V1's persisted `tableMeta.columns` (shown before the first load).
+        column_hint: Option<usize>,
         grid: Entity<DataGridView>,
         _grid_sub: Subscription,
     },
@@ -172,6 +197,11 @@ enum TabContent {
 
 struct WorkspaceTab {
     id: usize,
+    /// Connection the tab belongs to (V1 `QueryTab.connectionId`), for connection-colored pills.
+    connection_id: Option<String>,
+    /// The tab's own database / schema target (V1 `QueryTab.database/schema`).
+    database: Option<String>,
+    schema: Option<String>,
     title: SharedString,
     pinned: bool,
     dirty: bool,
@@ -202,6 +232,10 @@ impl WorkspaceTab {
 }
 
 /// Native macOS Rust + GPUI DBX Desktop Workspace matching v1 local-only specification.
+/// Height of the query surface outside the split editor: the `h-9` editor toolbar plus the
+/// divider allowance V1's Splitpanes leaves (measured: 202px editor pane at 714px).
+const SQL_SPLIT_CHROME: f32 = 63.0;
+
 pub struct DbxWorkspace {
     theme_mode: ThemeMode,
     accent: AccentPalette,
@@ -210,6 +244,32 @@ pub struct DbxWorkspace {
     focus_handle: FocusHandle,
 
     more_menu_open: bool,
+    /// Open editor-toolbar popover (More menu / connection / database / schema picker).
+    editor_popover: Option<editor_toolbar::EditorPopover>,
+    picker_search: Entity<TextFieldView>,
+    _picker_search_sub: Subscription,
+    /// Measured editor toolbar width, for V1's condensing tiers.
+    editor_toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Tab whose context was last adopted into the active connection/database/schema.
+    context_tab_id: Option<usize>,
+    /// V1 explain mode (`explain` / `autotrace` = EXPLAIN ANALYZE).
+    explain_analyze: bool,
+    /// V1 result surface state: auto keep results (pin), results pane open, result-only view.
+    result_auto_keep: bool,
+    results_pane_open: bool,
+    result_fullscreen: bool,
+    right_toolbar_labels: bool,
+    tree: sidebar::SidebarTree,
+    tree_row_h: f32,
+    tabs_restored: bool,
+    v1_colorize_tabs: bool,
+    v1_colorize_tabs_scope: String,
+    v1_open_tabs_restore_mode: String,
+    v1_sidebar_font_size: f32,
+    v1_sidebar_indent: f32,
+    v1_connection_icon_style: String,
+    v1_sidebar_object_info_mode: String,
+    v1_sidebar_global_search_local: bool,
     zen_mode: bool,
     toast_message: Option<SharedString>,
     context_menu: Option<(ContextMenuState, ContextMenuTarget)>,
@@ -224,6 +284,10 @@ pub struct DbxWorkspace {
     sidebar_collapsed: bool,
     sidebar_width: f32,
     editor_height: f32,
+    /// V1 `resultsPaneSize` (% of the query surface given to results, default 68) and the
+    /// measured query surface height it applies to.
+    results_pane_pct: f32,
+    sql_body_h: std::rc::Rc<std::cell::Cell<f32>>,
     dragging: Option<DragState>,
 
     groups: Vec<ConnectionGroup>,
@@ -297,10 +361,13 @@ impl Focusable for DbxWorkspace {
 impl DbxWorkspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let data_dir = cx.global::<DbxCoreGlobal>().data_dir.clone();
-        let prefs = load_gpui_prefs(&data_dir);
-        let theme_mode = ThemeMode::Light;
+        let mut prefs = load_gpui_prefs(&data_dir);
+        // V1 `dbx.db` settings are the source of truth for shared appearance/editor keys.
+        let v1 = cx.global::<V1SettingsGlobal>().0.clone();
+        v1.apply_to_prefs(&mut prefs);
+        let theme_mode = ThemeMode::from_key(v1.theme_mode_key());
         let accent = AccentPalette::from_key(&prefs.accent_palette);
-        let theme = Self::resolve_theme_from_prefs(theme_mode, &prefs);
+        let theme = Self::resolve_theme_from_prefs(theme_mode, &prefs, Self::os_is_dark(cx));
         let groups = load_connection_groups(&data_dir);
 
         let history = load_recent_history(&data_dir, 80);
@@ -316,9 +383,12 @@ impl DbxWorkspace {
                 this.open_new_query_for_active_context(cx);
             }
             WelcomeEvent::OpenDemoSqlite => this.create_and_open_demo_sqlite(cx),
-            WelcomeEvent::SelectConnection(cfg) => this.select_connection(cfg.clone(), cx),
+            WelcomeEvent::OpenConnectionQuery(cfg) => this.open_connection_query(cfg.clone(), cx),
             WelcomeEvent::LoadHistorySql { title, sql } => {
                 this.add_sql_tab(title.clone(), None, sql, cx);
+            }
+            WelcomeEvent::OpenSavedSql(id) => {
+                this.open_saved_sql_from_welcome(id.clone(), cx);
             }
             WelcomeEvent::OpenHistory => {
                 this.right_dock
@@ -441,13 +511,31 @@ impl DbxWorkspace {
         let chart_view = cx.new(|_| QueryChartView::new(theme));
 
         let sidebar_filter_input =
-            cx.new(|cx| TextFieldView::new("sidebar-filter", "Search...", theme, cx));
+            cx.new(|cx| {
+                TextFieldView::new("sidebar-filter", "Search...", theme, cx)
+                    .with_bare(true)
+                    .with_height(22.0)
+            });
         let _sidebar_filter_sub =
             cx.subscribe(&sidebar_filter_input, |this, _input, ev: &TextFieldEvent, cx| {
                 if let TextFieldEvent::Changed(text) = ev {
                     this.sidebar_filter = text.clone();
                     cx.notify();
                 }
+            });
+
+        let picker_search = cx.new(|cx| {
+            TextFieldView::new("editor-picker-search", "Search...", theme, cx)
+                .with_bare(true)
+                .with_height(22.0)
+        });
+        let _picker_search_sub =
+            cx.subscribe(&picker_search, |this, _input, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Cancel => {
+                    this.editor_popover = None;
+                    cx.notify();
+                }
+                _ => cx.notify(),
             });
 
         let group_rename_input =
@@ -472,6 +560,27 @@ impl DbxWorkspace {
             prefs,
             focus_handle: cx.focus_handle(),
             more_menu_open: false,
+            editor_popover: None,
+            picker_search,
+            _picker_search_sub,
+            editor_toolbar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            context_tab_id: None,
+            explain_analyze: false,
+            result_auto_keep: false,
+            results_pane_open: true,
+            result_fullscreen: false,
+            right_toolbar_labels: false,
+            tree: sidebar::SidebarTree::default(),
+            tree_row_h: 29.0,
+            tabs_restored: false,
+            v1_colorize_tabs: v1.editor.colorize_connection_tabs,
+            v1_colorize_tabs_scope: v1.editor.colorize_connection_tabs_scope.clone(),
+            v1_open_tabs_restore_mode: v1.editor.open_tabs_restore_mode.clone(),
+            v1_sidebar_font_size: v1.editor.sidebar_font_size.clamp(10.0, 24.0),
+            v1_sidebar_indent: v1.editor.sidebar_indent.clamp(8.0, 32.0),
+            v1_connection_icon_style: v1.editor.sidebar_connection_icon_style.clone(),
+            v1_sidebar_object_info_mode: v1.editor.sidebar_object_info_mode.clone(),
+            v1_sidebar_global_search_local: v1.editor.sidebar_global_search_local,
             zen_mode: false,
             toast_message: None,
             context_menu: None,
@@ -481,8 +590,13 @@ impl DbxWorkspace {
             manual_tx_session_id: None,
             unlocked_until: HashMap::new(),
             sidebar_collapsed: false,
-            sidebar_width: 256.0,
+            sidebar_width: crate::v1_settings::v1_sidebar_width(),
             editor_height: 210.0,
+            results_pane_pct: crate::v1_settings::v1_local_storage_get("dbx-results-pane-size")
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| *v > 0.0)
+                .unwrap_or(68.0),
+            sql_body_h: Default::default(),
             dragging: None,
             groups,
             renaming_group_id: None,
@@ -546,8 +660,18 @@ impl DbxWorkspace {
         workspace
     }
 
-    fn resolve_theme_from_prefs(mode: ThemeMode, prefs: &GpuiWorkspacePrefs) -> DbxTheme {
-        let os_dark = false;
+    fn os_is_dark(cx: &gpui::App) -> bool {
+        matches!(
+            cx.window_appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        )
+    }
+
+    fn resolve_theme_from_prefs(
+        mode: ThemeMode,
+        prefs: &GpuiWorkspacePrefs,
+        os_dark: bool,
+    ) -> DbxTheme {
         DbxTheme::resolve(
             mode,
             os_dark,
@@ -559,19 +683,36 @@ impl DbxWorkspace {
         )
     }
 
-    fn load_saved_appearance(&mut self, cx: &mut Context<Self>) {
+    fn load_saved_appearance(&mut self, _cx: &mut Context<Self>) {
+        // Appearance is loaded synchronously from V1 storage in `DbxWorkspace::new`.
+    }
+
+    /// Persist shared appearance + editor settings back to V1 `dbx.db`.
+    /// Rows-per-page "Set default": V1 `updateEditorSettings({ pageSize })`.
+    fn set_default_result_page_size(&mut self, size: usize, cx: &mut Context<Self>) {
+        self.prefs.result_page_size = size;
+        self.persist_v1_settings(cx);
+    }
+
+    fn persist_v1_settings(&mut self, cx: &mut Context<Self>) {
+        let mode_key = self.theme_mode.key().to_string();
+        let mut shared = cx.global::<V1SettingsGlobal>().0.clone();
+        shared.update_from_prefs(&self.prefs, &mode_key);
+        cx.set_global(V1SettingsGlobal(shared.clone()));
         let state = cx.global::<DbxCoreGlobal>().state.clone();
-        let task = Tokio::spawn(cx, async move { load_settings_bundle(&state).await });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok((_desktop, appearance))) = task.await {
-                if let Some(mode_str) = appearance.theme_mode {
-                    let target_mode = ThemeMode::from_key(&mode_str);
-                    let _ = this.update(cx, |ws, cx| {
-                        if ws.theme_mode != target_mode {
-                            ws.apply_theme_mode(target_mode, cx);
-                        }
-                    });
-                }
+        Tokio::spawn(cx, async move {
+            if let Err(err) = save_v1_appearance(
+                &state,
+                shared.theme_mode_key(),
+                shared.palette_key(),
+                shared.corner_key(),
+            )
+            .await
+            {
+                log::error!("failed to save V1 appearance: {err}");
+            }
+            if let Err(err) = save_v1_editor_settings(&state, &shared.editor).await {
+                log::error!("failed to save V1 editor settings: {err}");
             }
         })
         .detach();
@@ -589,6 +730,7 @@ impl DbxWorkspace {
             w.sync_state(conns, active_id, history, cx);
             w.sync_extended_state(connected, saved, mode, cx);
         });
+        self.refresh_welcome_v1_data(cx);
     }
 
     fn sync_bookmarks_to_dock(&self, cx: &mut Context<Self>) {
@@ -719,7 +861,7 @@ impl DbxWorkspace {
     ) {
         self.theme_mode = mode;
         self.accent = accent;
-        self.theme = Self::resolve_theme_from_prefs(mode, &self.prefs);
+        self.theme = Self::resolve_theme_from_prefs(mode, &self.prefs, Self::os_is_dark(cx));
         let theme = self.theme;
         let prefs = self.prefs.clone();
         self.sidebar_filter_input
@@ -791,6 +933,7 @@ impl DbxWorkspace {
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let next = self.theme_mode.cycle();
         self.apply_theme_mode(next, cx);
+        self.persist_v1_settings(cx);
         self.show_toast(format!("Theme: {}", next.label()), cx);
     }
 
@@ -830,6 +973,22 @@ impl DbxWorkspace {
     }
 
     fn open_table_data_tab(&mut self, table_name: String, cx: &mut Context<Self>) {
+        self.open_table_data_tab_impl(table_name, None, cx);
+    }
+
+    /// Restored data tab: created in V1's "needs to be reloaded" state without querying.
+    fn open_table_data_tab_lazy(&mut self, table_name: String, column_hint: Option<usize>, cx: &mut Context<Self>) {
+        self.open_table_data_tab_impl(table_name, Some(column_hint), cx);
+    }
+
+    fn open_table_data_tab_impl(
+        &mut self,
+        table_name: String,
+        restored: Option<Option<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let lazy = restored.is_some();
+        let column_hint = restored.flatten();
         let Some(conn) = self.active_connection().cloned() else {
             return;
         };
@@ -881,7 +1040,7 @@ impl DbxWorkspace {
             return;
         }
 
-        if !self.table_columns.contains_key(&table_name) {
+        if !lazy && !self.table_columns.contains_key(&table_name) {
             self.fetch_table_columns(table_name.clone(), cx);
         }
 
@@ -899,8 +1058,10 @@ impl DbxWorkspace {
         let cell_colors = self.prefs.cell_color_coding;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let page_size = self.prefs.result_page_size;
         let grid = cx.new(|cx| {
             let mut g = DataGridView::new(theme, cx);
+            g.set_page_size(page_size, cx);
             g.set_colorize_types(cell_colors, cx);
             g
         });
@@ -925,6 +1086,7 @@ impl DbxWorkspace {
             DataGridEvent::RequestExactCount { where_clause } => {
                 this.request_active_table_exact_count(where_clause.clone(), true, cx);
             }
+            DataGridEvent::SetDefaultPageSize(size) => this.set_default_result_page_size(*size, cx),
             DataGridEvent::Notification(msg) => {
                 this.show_toast(msg.clone(), cx);
             }
@@ -932,6 +1094,9 @@ impl DbxWorkspace {
 
         let db_logo_key = db_logo_key_for_config(&conn);
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(table_name.clone()),
             pinned: false,
@@ -945,12 +1110,19 @@ impl DbxWorkspace {
                 table_name,
                 query_sql: sql,
                 mode: TableTabMode::Data,
+                column_hint,
                 grid,
                 _grid_sub,
             },
         });
         self.active_tab_index = self.tabs.len().saturating_sub(1);
         self.show_welcome = false;
+        if lazy {
+            if let Some(TabContent::TableData { grid, .. }) = self.tabs.last().map(|t| &t.content) {
+                grid.update(cx, |g, cx| g.set_needs_reload(true, cx));
+            }
+            return;
+        }
         self.refresh_active_table_tab(cx);
         self.request_active_table_exact_count(String::new(), false, cx);
     }
@@ -1081,8 +1253,16 @@ impl DbxWorkspace {
             return;
         };
 
-        let mut edit_ctx = self.infer_edit_context(&sql, Some(table_name));
+        let mut edit_ctx = self.infer_edit_context(&sql, Some(table_name.clone()));
         edit_ctx.schema = schema.clone();
+        // Primary keys drive the key column marker and DML generation; restored tabs have no
+        // cached columns yet, so load them with the rows.
+        let cached_cols = self
+            .table_columns
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&table_name))
+            .map(|(_, cols)| cols.clone());
+        let cols_table = cached_cols.is_none().then(|| table_name.clone());
         let global = cx.global::<DbxCoreGlobal>();
         let state = global.state.clone();
         let data_dir = global.data_dir.clone();
@@ -1098,9 +1278,11 @@ impl DbxWorkspace {
         let sql_task = sql.clone();
         let db_task = database.clone();
         let conn_task = conn_id.clone();
+        let table_for_cache = cols_table.clone();
+        let index_table = table_name.clone();
 
         let tokio_task = Tokio::spawn(cx, async move {
-            execute_sql(
+            let result = execute_sql(
                 &state,
                 &conn_task,
                 &db_task,
@@ -1109,11 +1291,69 @@ impl DbxWorkspace {
                 None,
                 max_rows,
             )
-            .await
+            .await;
+            // `listIndexes` for the header index markers (V1 `columnIndexMap`).
+            let indexes = if result.is_ok() {
+                dbx_core::schema::list_indexes_core(
+                    &state,
+                    &conn_task,
+                    &db_task,
+                    schema.as_deref().unwrap_or_default(),
+                    &index_table,
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let columns = match cols_table {
+                Some(tbl) if result.is_ok() => load_table_columns(
+                    &state,
+                    &conn_task,
+                    &db_task,
+                    schema.as_deref().unwrap_or_default(),
+                    &tbl,
+                )
+                .await
+                .ok(),
+                _ => None,
+            };
+            result.map(|r| (r, columns, indexes))
         });
 
         cx.spawn(async move |this, cx| match tokio_task.await {
-            Ok(Ok(result)) => {
+            Ok(Ok((result, columns, indexes))) => {
+                let mut edit_ctx = edit_ctx;
+                if let Some(cols) = &columns {
+                    edit_ctx.primary_keys =
+                        cols.iter().filter(|c| c.is_primary_key).map(|c| c.name.clone()).collect();
+                }
+                let meta_types: Vec<(String, String)> = columns
+                    .as_ref()
+                    .or(cached_cols.as_ref())
+                    .map(|cols| {
+                        cols.iter()
+                            .map(|c| {
+                                (
+                                    c.name.clone(),
+                                    dbx_gpui_grid::format_metadata_column_type_label(
+                                        &c.data_type,
+                                        c.character_maximum_length,
+                                        c.numeric_precision,
+                                        c.numeric_scale,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let index_cols: Vec<(Vec<String>, bool, bool)> =
+                    indexes.into_iter().map(|i| (i.columns, i.is_primary, i.is_unique)).collect();
+                let pks = edit_ctx.primary_keys.clone();
+                let _ = grid.update(cx, |g, cx| {
+                    g.set_table_column_types(meta_types, cx);
+                    g.set_column_indexes(&index_cols, &pks, cx);
+                });
                 let rows = result.rows.len();
                 let ms = result.execution_time_ms;
                 let for_chart = result.clone();
@@ -1129,6 +1369,9 @@ impl DbxWorkspace {
                 );
                 let _ = grid.update(cx, |g, cx| g.set_result(result, edit_ctx, cx));
                 let _ = this.update(cx, |ws, cx| {
+                    if let (Some(cols), Some(tbl)) = (columns, table_for_cache) {
+                        ws.table_columns.insert(tbl, cols);
+                    }
                     ws.chart_view
                         .update(cx, |c, cx| c.set_result(Some(for_chart), cx));
                     ws.status_message = SharedString::from(format!("Loaded {rows} rows in {ms} ms"));
@@ -1181,9 +1424,12 @@ impl DbxWorkspace {
             ed.set_schema_tables(table_names, cx);
             ed
         });
+        let page_size = self.prefs.result_page_size;
         let grid = cx.new(|cx| {
             let mut g = DataGridView::new(theme, cx);
+            g.set_page_size(page_size, cx);
             g.set_colorize_types(prefs.cell_color_coding, cx);
+            g.set_external_toolbar(true, cx);
             g
         });
 
@@ -1237,16 +1483,26 @@ impl DbxWorkspace {
         });
         let _grid_sub = cx.subscribe(&grid, |this, _grid, event: &DataGridEvent, cx| match event {
             DataGridEvent::CommitDml(stmts) => this.commit_grid_dml(stmts.clone(), cx),
-            DataGridEvent::Refresh => this.run_active_query(false, false, cx),
+            DataGridEvent::Refresh => {
+                let offset = this
+                    .active_sql_grid()
+                    .map(|g| g.read(cx).page_offset())
+                    .unwrap_or(0);
+                this.run_active_query_page(offset, cx)
+            }
             DataGridEvent::CancelQuery => this.cancel_active_query(cx),
-            DataGridEvent::ApplyServerQuery { .. } => this.run_active_query(false, false, cx),
+            DataGridEvent::ApplyServerQuery { offset, .. } => this.run_active_query_page(*offset, cx),
             DataGridEvent::RequestExactCount { .. } => {}
+            DataGridEvent::SetDefaultPageSize(size) => this.set_default_result_page_size(*size, cx),
             DataGridEvent::Notification(msg) => {
                 this.show_toast(msg.clone(), cx);
             }
         });
 
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: title.into(),
             pinned: false,
@@ -1276,6 +1532,9 @@ impl DbxWorkspace {
             v
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(format!("{} (db{})", conn.name, db_index)),
             pinned: false,
@@ -1300,6 +1559,9 @@ impl DbxWorkspace {
         let title = SharedString::from(format!("{database}.{collection}"));
         let view = cx.new(|cx| MongoBrowserView::new(conn_id, database, collection, theme, cx));
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title,
             pinned: false,
@@ -1335,6 +1597,9 @@ impl DbxWorkspace {
             )
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(title),
             pinned: false,
@@ -1362,6 +1627,9 @@ impl DbxWorkspace {
             )
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(format!(
                 "{}: {}",
@@ -1425,6 +1693,9 @@ impl DbxWorkspace {
             }
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(format!("Objects ({db})")),
             pinned: false,
@@ -1462,6 +1733,9 @@ impl DbxWorkspace {
             )
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from("Data Transfer"),
             pinned: false,
@@ -1494,6 +1768,9 @@ impl DbxWorkspace {
             }
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(title),
             pinned: false,
@@ -1525,6 +1802,9 @@ impl DbxWorkspace {
         let table_names: Vec<String> = self.tables.iter().map(|t| t.name.clone()).collect();
         let view = cx.new(|cx| ErDiagramView::new(theme, conn_id, db.clone(), schema, table_names, cx));
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from(format!("ER Diagram ({db})")),
             pinned: false,
@@ -1559,6 +1839,9 @@ impl DbxWorkspace {
             }
         });
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from("Admin Hub"),
             pinned: false,
@@ -1647,7 +1930,9 @@ impl DbxWorkspace {
                 prefs,
             } => {
                 this.prefs = prefs.clone();
+                this.prefs.floating_panels = this.prefs.layout_mode == "separated";
                 this.apply_theme_and_accent(*theme_mode, *accent, cx);
+                this.persist_v1_settings(cx);
                 this.sync_welcome(cx);
                 this.show_toast("Settings applied", cx);
             }
@@ -1659,6 +1944,9 @@ impl DbxWorkspace {
         });
 
         self.tabs.push(WorkspaceTab {
+            connection_id: self.active_connection_id.clone(),
+                database: self.active_database.clone(),
+                schema: self.active_schema.clone(),
             id,
             title: SharedString::from("Settings"),
             pinned: false,
@@ -1990,6 +2278,7 @@ impl DbxWorkspace {
                         ws.groups = groups;
                     }
                     ws.sync_welcome(cx);
+                    ws.restore_v1_open_tabs(cx);
                     ws.status_message = SharedString::from(format!(
                         "{count} connection{} loaded",
                         if count == 1 { "" } else { "s" }
@@ -1998,6 +2287,8 @@ impl DbxWorkspace {
                 });
             }
             Ok(Err(err)) => {
+                log::error!("failed to load saved connections: {err}");
+                eprintln!("[dbx-gpui] failed to load saved connections: {err}");
                 let _ = this.update(cx, |ws, cx| {
                     ws.status_message = SharedString::from(format!("Storage error: {err}"));
                     cx.notify();
@@ -2090,119 +2381,22 @@ impl DbxWorkspace {
         .detach();
     }
 
+    /// Connect (or focus) a connection and expand it in the sidebar tree.
     fn select_connection(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
-        // Collapsing an already-connected node ONLY collapses its tree branch — NEVER disconnects!
-        if self.active_connection_id.as_deref() == Some(config.id.as_str()) && !self.connecting {
-            if self.expanded_connections.contains(&config.id) {
-                self.expanded_connections.remove(&config.id);
-            } else {
-                self.expanded_connections.insert(config.id.clone());
-            }
+        self.expanded_connections.insert(config.id.clone());
+        if self.connected_ids.contains(&config.id) && self.tree.conn_children.contains_key(&config.id) {
+            self.active_connection_id = Some(config.id.clone());
             cx.notify();
             return;
         }
-
-        let state = cx.global::<DbxCoreGlobal>().state.clone();
-        self.connecting = true;
-        self.status_message = SharedString::from(format!("Connecting to {}...", config.name));
-        cx.notify();
-
-        let task = Tokio::spawn(cx, async move {
-            let snapshot = connect_and_load_schema(&state, &config).await?;
-            Ok::<_, String>((config, snapshot))
-        });
-
-        cx.spawn(async move |this, cx| match task.await {
-            Ok(Ok((config, snapshot))) => {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.connecting = false;
-                    ws.connected_ids.insert(config.id.clone());
-                    ws.active_connection_id = Some(config.id.clone());
-                    ws.expanded_connections.insert(config.id.clone());
-                    ws.databases = snapshot.databases;
-                    ws.active_database = Some(snapshot.active_database.clone());
-                    ws.expanded_databases.clear();
-                    ws.expanded_databases.insert(snapshot.active_database.clone());
-                    ws.schemas_folder_expanded = true;
-                    ws.schemas = snapshot.schemas;
-                    ws.schema_comments = snapshot.schema_comments;
-                    ws.active_schema = snapshot.active_schema.clone();
-                    ws.expanded_schemas.clear();
-                    if let Some(sc) = &snapshot.active_schema {
-                        ws.expanded_schemas.insert(sc.clone());
-                    }
-                    if let Some(ver) = snapshot.server_version {
-                        ws.server_versions.insert(config.id.clone(), ver);
-                    }
-                    ws.tables = snapshot.tables;
-                    ws.schema_objects = snapshot.objects;
-                    ws.tables_group_expanded = true;
-                    ws.views_group_expanded = false;
-                    ws.functions_group_expanded = false;
-                    ws.sequences_group_expanded = false;
-                    ws.extensions_group_expanded = false;
-                    ws.expanded_tables.clear();
-                    ws.table_columns.clear();
-                    ws.sync_welcome(cx);
-
-                    if config.db_type == DatabaseType::Redis {
-                        let db_idx = snapshot
-                            .active_database
-                            .strip_prefix("db")
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .unwrap_or(0);
-                        ws.open_redis_tab(&config, db_idx, cx);
-                    } else if config.db_type == DatabaseType::MongoDb {
-                        if let Some(first_col) = ws.tables.first().map(|t| t.name.clone()) {
-                            ws.open_mongo_tab(
-                                config.id.clone(),
-                                snapshot.active_database.clone(),
-                                first_col,
-                                cx,
-                            );
-                        }
-                    } else if config.db_type == DatabaseType::Elasticsearch {
-                        let first_idx = ws
-                            .tables
-                            .first()
-                            .map(|t| t.name.clone())
-                            .unwrap_or_default();
-                        ws.open_elasticsearch_tab(&config, first_idx, cx);
-                    } else if config.db_type == DatabaseType::MessageQueue {
-                        ws.open_mq_tab(&config, snapshot.active_database.clone(), cx);
-                    } else {
-                        let dialect = sql_dialect_for_config(&config);
-                        for tab in &ws.tabs {
-                            if let TabContent::Sql { editor, .. } = &tab.content {
-                                editor.update(cx, |ed, cx| ed.set_dialect(dialect, cx));
-                            }
-                        }
-                        ws.sync_schema_to_editors(cx);
-                        ws.preload_columns_for_first_tables(cx);
-                    }
-                    ws.status_message = SharedString::from(format!(
-                        "Connected to {} • {}",
-                        config.name, snapshot.active_database
-                    ));
-                    cx.notify();
-                });
-            }
-            Ok(Err(err)) => {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.connecting = false;
-                    ws.status_message = SharedString::from(format!("Connect error: {err}"));
-                    cx.notify();
-                });
-            }
-            Err(_) => {}
-        })
-        .detach();
+        self.tree_connect(config, cx);
     }
 
     fn disconnect_connection_by_id(&mut self, conn_id: String, cx: &mut Context<Self>) {
         let state = cx.global::<DbxCoreGlobal>().state.clone();
         self.connected_ids.remove(&conn_id);
         self.expanded_connections.remove(&conn_id);
+        self.tree_forget_connection(&conn_id);
         self.unlocked_until.remove(&conn_id);
         self.server_versions.remove(&conn_id);
 
@@ -2661,6 +2855,7 @@ impl DbxWorkspace {
         let ev = self.explain_view.clone();
 
         self.bottom_mode = BottomPaneMode::ExplainPlan;
+        self.results_pane_open = true;
         ev.update(cx, |v, cx| v.set_loading(true, cx));
         cx.notify();
 
@@ -2871,9 +3066,35 @@ impl DbxWorkspace {
     }
 
     fn execute_sql_now(&mut self, sql: String, new_result_tab: bool, cx: &mut Context<Self>) {
+        self.execute_sql_page(sql, new_result_tab, 0, cx);
+    }
+
+    /// Re-run one page of the active SQL tab's paged result (`DataGridPagination`).
+    fn run_active_query_page(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let base = self.tabs.get(self.active_tab_index).and_then(|t| match &t.content {
+            TabContent::Sql { grid, .. } => grid.read(cx).query_page_base_sql().map(str::to_string),
+            _ => None,
+        });
+        match base {
+            Some(sql) => self.execute_sql_page(sql, false, offset, cx),
+            None => self.run_active_query(false, false, cx),
+        }
+    }
+
+    /// V1 `executeQuery`: a single read query runs as page SQL built by the shared
+    /// `build_query_pagination_execution_plan` (`LIMIT pageSize OFFSET n`); everything else
+    /// runs as written.
+    fn execute_sql_page(
+        &mut self,
+        sql: String,
+        new_result_tab: bool,
+        page_offset: usize,
+        cx: &mut Context<Self>,
+    ) {
         let Some(connection_id) = self.active_connection_id.clone() else {
             return;
         };
+        let db_type = self.active_connection().map(|c| c.db_type);
         let conn_name = self
             .active_connection()
             .map(|c| c.name.clone())
@@ -2918,14 +3139,46 @@ impl DbxWorkspace {
         let manual_tx = self.manual_tx_mode;
         let existing_tx_id = self.manual_tx_session_id.clone();
 
+        let page_size = grid.read(cx).page_size();
+        let page_plan = (!manual_tx).then(|| {
+            use dbx_core::query_result_sql::{
+                build_query_pagination_execution_plan, QueryPagination,
+                QueryPaginationExecutionPlanOptions,
+            };
+            build_query_pagination_execution_plan(QueryPaginationExecutionPlanOptions {
+                sql: sql.clone(),
+                query_base_sql: sql.clone(),
+                database_type: db_type,
+                pagination: QueryPagination { limit: page_size, offset: page_offset, session_id: None },
+                use_agent_cursor: false,
+                first_page_uses_actual_sql: false,
+                execution_hint: None,
+                server_version: None,
+                server_comment: None,
+            })
+        });
+        let page_plan = page_plan.filter(|p| {
+            p.page_sql.is_some()
+                && p.pagination_error.is_none()
+                && p.pagination_row_number_column.is_none()
+                && !p.use_agent_result_session
+        });
+        let (sql_to_run, page_sql) = match &page_plan {
+            Some(p) => (p.sql_to_execute.clone(), p.page_sql.clone()),
+            None => (sql.clone(), None),
+        };
+        let paged_base = page_sql.is_some().then(|| sql.clone());
+
         self.bottom_mode = BottomPaneMode::DataGrid;
+        self.results_pane_open = true;
         grid.update(cx, |g, cx| {
-            g.set_executed_sql(sql.clone(), cx);
+            g.set_executed_sql(page_sql.clone().unwrap_or_else(|| sql.clone()), cx);
+            g.set_query_page(paged_base, if page_sql.is_some() { page_offset } else { 0 }, cx);
             g.set_loading(true, cx);
         });
         cx.notify();
 
-        let sql_for_task = sql.clone();
+        let sql_for_task = sql_to_run;
         let db_for_task = database.clone();
         let conn_for_task = connection_id.clone();
 
@@ -2980,8 +3233,13 @@ impl DbxWorkspace {
                 );
                 let updated_history = load_recent_history(&data_dir, 80);
                 let result_for_chart = result.clone();
+                // V1 shows Messages when a statement returns server messages but no rows.
+                let messages_only = result.columns.is_empty() && !result.messages.is_empty();
                 let _ = grid.update(cx, |g, cx| g.set_result(result, edit_ctx, cx));
                 let _ = this.update(cx, |ws, cx| {
+                    if messages_only {
+                        ws.bottom_mode = BottomPaneMode::Messages;
+                    }
                     ws.active_cancel_token = None;
                     ws.active_query_task = None;
                     if let Some(tid) = new_tx_id {
@@ -3208,7 +3466,8 @@ impl DbxWorkspace {
                 start_width,
             } => {
                 let delta = f32::from(event.position.x) - start_x;
-                self.sidebar_width = (start_width + delta).clamp(200.0, 460.0);
+                // V1 `usePanelResize`: PANEL_MIN_WIDTH 240, DEFAULT_PANEL_MAX_WIDTH 800.
+                self.sidebar_width = (start_width + delta).clamp(240.0, 800.0);
                 cx.notify();
             }
             DragState::Editor {
@@ -3216,7 +3475,12 @@ impl DbxWorkspace {
                 start_height,
             } => {
                 let delta = f32::from(event.position.y) - start_y;
-                self.editor_height = (start_height + delta).clamp(110.0, 520.0);
+                self.editor_height = (start_height + delta).max(60.0);
+                let body = self.sql_body_h.get();
+                if body > 0.0 {
+                    let pct = 100.0 - (self.editor_height + SQL_SPLIT_CHROME) / body * 100.0;
+                    self.results_pane_pct = pct.clamp(20.0, 85.0);
+                }
                 cx.notify();
             }
         }
@@ -3259,7 +3523,9 @@ impl DbxWorkspace {
         let ks = &event.keystroke;
         if !ks.modifiers.platform {
             if ks.key == "escape" {
-                if self.context_menu.is_some() {
+                if self.editor_popover.is_some() {
+                    self.editor_popover = None;
+                } else if self.context_menu.is_some() {
                     self.context_menu = None;
                 } else if self.safety_modal.is_some() {
                     self.safety_modal = None;
@@ -3293,6 +3559,23 @@ impl DbxWorkspace {
                 }
             }
             "," => self.open_settings_tab(cx),
+            // V1 `Cmd+R`: reload the active tab's data / re-run its result.
+            "r" if !ks.modifiers.shift => {
+                if !self.show_welcome {
+                    let grid = self.tabs.get(self.active_tab_index).and_then(|t| match &t.content {
+                        TabContent::TableData { grid, .. } | TabContent::Sql { grid, .. } => Some(grid.clone()),
+                        _ => None,
+                    });
+                    if let Some(grid) = grid {
+                        grid.update(cx, |g, cx| {
+                            if g.needs_reload() || g.has_output() {
+                                g.set_needs_reload(false, cx);
+                                g.request_refresh(cx);
+                            }
+                        });
+                    }
+                }
+            }
             "b" => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 cx.notify();
@@ -3343,6 +3626,9 @@ impl DbxWorkspace {
         let Some((_, target)) = self.context_menu.take() else {
             return;
         };
+        if self.tree_handle_menu_action(&target, action_id.as_ref(), cx) {
+            return;
+        }
         match target {
             ContextMenuTarget::Tab(idx) => match action_id.as_ref() {
                 "tab-pin" => {
@@ -3532,6 +3818,7 @@ impl DbxWorkspace {
                     _ => {}
                 }
             }
+            ContextMenuTarget::TreeNode(_) => {}
             ContextMenuTarget::Editor => match action_id.as_ref() {
                 "ed-run-cursor" => self.run_active_query(true, false, cx),
                 "ed-run-all" => self.run_active_query(false, false, cx),
@@ -3571,632 +3858,60 @@ impl Render for DbxWorkspace {
         let win_h = f32::from(vp.height).max(240.0);
         let theme = self.theme;
         let floating = self.prefs.floating_panels;
-        let is_running = self.active_query_task.is_some();
-        let filter_needle = self.sidebar_filter.trim().to_ascii_lowercase();
-        let settings_active = !self.show_welcome
-            && self
-                .tabs
-                .get(self.active_tab_index)
-                .is_some_and(|t| t.is_settings());
-
-        let panel_radius = if floating { px(6.0) } else { px(0.0) };
-
-        // 1. Ultra-Clean Pic 1 AppToolbar (New Connection | New Query | Data Transfer | More ▾   ...   Library | History | Theme | Settings)
-        let toolbar_btn = |id: &'static str, ic: DbxIcon, label: &'static str, active: bool| {
-            h_flex()
-                .id(id)
-                .h(px(28.0))
-                .px(px(8.0))
-                .gap(px(5.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .when(active, |el| el.bg(theme.bg_hover))
-                .hover(move |s| s.bg(theme.bg_hover))
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_primary)
-                .whitespace_nowrap()
-                .child(icon(ic, 13.0, theme.text_secondary))
-                .child(label)
-        };
-
-        let toolbar_icon_btn = |id: &'static str, ic: DbxIcon, active: bool| {
-            div()
-                .id(id)
-                .relative()
-                .h(px(28.0))
-                .w(px(28.0))
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(active, |el| el.bg(theme.bg_hover))
-                .hover(move |s| s.bg(theme.bg_hover))
-                .child(icon(
-                    ic,
-                    14.0,
-                    if active {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    },
-                ))
-                .when(active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .bottom(px(2.0))
-                            .size(px(3.0))
-                            .rounded(px(2.0))
-                            .bg(theme.accent),
-                    )
-                })
-        };
-
-        let toolbar = h_flex()
-            .h(px(38.0))
-            .w_full()
-            .pl(px(76.0))
-            .pr(px(10.0))
-            .gap(px(2.0))
-            .bg(theme.bg_gutter)
-            .border_b_1()
-            .border_color(theme.border)
-            .when(self.sidebar_collapsed, |el| {
-                el.child(
-                    toolbar_icon_btn("btn-expand-sidebar", DbxIcon::PanelLeft, false).on_click(
-                        cx.listener(|this, _ev, _window, cx| {
-                            this.sidebar_collapsed = false;
-                            cx.notify();
-                        }),
-                    ),
-                )
-            })
-            .child(
-                toolbar_btn("btn-new-conn", DbxIcon::Database, "New Connection", false).on_click(
-                    cx.listener(|this, _ev, _window, cx| {
-                        this.open_connection_modal(None, cx);
-                    }),
-                ),
-            )
-            .child(
-                toolbar_btn("btn-new-query", DbxIcon::FilePlus, "New Query", false).on_click(
-                    cx.listener(|this, _ev, _window, cx| {
-                        this.open_new_query_for_active_context(cx);
-                    }),
-                ),
-            )
-            .child(
-                toolbar_btn("btn-transfer", DbxIcon::ArrowLeftRight, "Data Transfer", false)
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.open_transfer_tab(TransferSubTab::Export, cx);
-                    })),
-            )
-            .child(
-                h_flex()
-                    .id("btn-more-menu")
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .gap(px(4.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .when(self.more_menu_open, |el| el.bg(theme.bg_hover))
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
-                    .whitespace_nowrap()
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.more_menu_open = !this.more_menu_open;
-                        cx.notify();
-                    }))
-                    .child("More")
-                    .child(icon(DbxIcon::ChevronDown, 12.0, theme.text_muted)),
-            )
-            .child(
-                div()
-                    .id("toolbar-drag-zoom-spacer")
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, ev: &gpui::MouseDownEvent, window, _cx| {
-                            if ev.click_count == 2 {
-                                window.zoom_window();
-                            }
-                        }),
-                    ),
-            )
-            .child(
-                toolbar_icon_btn("btn-quick-open", DbxIcon::Search, self.quick_open.is_some())
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.open_quick_open(window, cx);
-                    })),
-            )
-            .child(
-                toolbar_icon_btn(
-                    "btn-saved-sql",
-                    DbxIcon::Bookmark,
-                    self.right_dock_open
-                        && self.right_dock.read(cx).active_tab() == RightDockTab::SavedSql,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    let same = this.right_dock_open
-                        && this.right_dock.read(cx).active_tab() == RightDockTab::SavedSql;
-                    this.right_dock
-                        .update(cx, |d, cx| d.set_active_tab(RightDockTab::SavedSql, cx));
-                    this.right_dock_open = !same;
-                    cx.notify();
-                })),
-            )
-            .child(
-                toolbar_icon_btn(
-                    "btn-history",
-                    DbxIcon::History,
-                    self.right_dock_open
-                        && self.right_dock.read(cx).active_tab() == RightDockTab::History,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    let same = this.right_dock_open
-                        && this.right_dock.read(cx).active_tab() == RightDockTab::History;
-                    this.right_dock
-                        .update(cx, |d, cx| d.set_active_tab(RightDockTab::History, cx));
-                    this.right_dock_open = !same;
-                    cx.notify();
-                })),
-            )
-            .child(
-                toolbar_icon_btn(
-                    "btn-theme-toggle",
-                    if self.theme_mode == ThemeMode::Dark {
-                        DbxIcon::Moon
-                    } else {
-                        DbxIcon::Sun
-                    },
-                    false,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.toggle_theme(cx);
-                })),
-            )
-            .child(
-                toolbar_icon_btn("btn-settings", DbxIcon::Settings, settings_active).on_click(
-                    cx.listener(|this, _ev, _window, cx| {
-                        this.open_settings_tab(cx);
-                    }),
-                ),
-            );
-
-        // Clean `More ▾` Dropdown Popover (matches AppToolbar.vue)
-        let more_popover = if self.more_menu_open {
-            let menu_item = |id: &'static str, ic: DbxIcon, label: &'static str, hint: &'static str| {
-                h_flex()
-                    .id(id)
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .gap(px(8.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .child(icon(ic, 13.0, theme.text_secondary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(label),
-                    )
-                    .when(!hint.is_empty(), |el| {
-                        el.child(div().text_xs().text_color(theme.text_muted).child(hint))
-                    })
-            };
-
-            let more_left = if self.sidebar_collapsed { 398.0 } else { 368.0 };
-            Some(
-                v_flex()
-                    .id("more-dropdown-popover")
-                    .absolute()
-                    .top(px(40.0))
-                    .left(px(more_left))
-                    .w(px(240.0))
-                    .p(px(5.0))
-                    .gap(px(1.0))
-                    .rounded(theme.r_md())
-                    .bg(theme.bg_popover)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                    .child(
-                        menu_item("more-quick-open", DbxIcon::Search, "Quick Open", "⌘P").on_click(
-                            cx.listener(|this, _ev, window, cx| {
-                                this.open_quick_open(window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        menu_item("more-obj-browser", DbxIcon::Database, "Object Browser", "")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_object_browser_tab(cx);
-                            })),
-                    )
-                    .child(
-                        menu_item("more-sql-file", DbxIcon::Upload, "Import / SQL File", "")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_transfer_tab(TransferSubTab::ImportSql, cx);
-                            })),
-                    )
-                    .child(
-                        menu_item("more-schema-diff", DbxIcon::GitCompare, "Schema Diff", "")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_diff_tab(DiffMode::SchemaDiff, cx);
-                            })),
-                    )
-                    .child(
-                        menu_item("more-data-cmp", DbxIcon::GitCompare, "Data Compare", "")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_diff_tab(DiffMode::DataCompare, cx);
-                            })),
-                    )
-                    .child(
-                        menu_item("more-er-diagram", DbxIcon::Network, "ER Diagram", "").on_click(
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.open_diagram_tab(cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        menu_item("more-admin", DbxIcon::Server, "Server Admin Hub", "")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_admin_tab(AdminSubTab::Dashboard, cx);
-                            })),
-                    )
-                    .child(div().h(px(1.0)).my(px(3.0)).bg(theme.border_subtle))
-                    .child(
-                        menu_item("more-zen", DbxIcon::Sparkles, "Zen Mode", "⇧⌘F12").on_click(
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.more_menu_open = false;
-                                this.zen_mode = !this.zen_mode;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        menu_item("more-demo", DbxIcon::Sparkles, "Demo SQLite Playground", "")
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.create_and_open_demo_sqlite(cx);
-                            })),
-                    )
-                    .child(
-                        menu_item("more-home", DbxIcon::Home, "Welcome Dashboard", "").on_click(
-                            cx.listener(|this, _ev, _window, cx| {
-                                this.more_menu_open = false;
-                                this.show_welcome = true;
-                                this.sync_welcome(cx);
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
-        } else {
-            None
-        };
-
-        // 2. Unified Pic 1 Sidebar Tree (Connection → Database → Schema → Tables / Views → Columns)
-        let active_is_mongo = self
-            .active_connection()
-            .is_some_and(|c| c.db_type == DatabaseType::MongoDb);
-        let regular_tables: Vec<&TableInfo> = self
-            .tables
-            .iter()
-            .filter(|t| {
-                !t.table_type.to_ascii_uppercase().contains("VIEW")
-                    && (filter_needle.is_empty()
-                        || t.name.to_ascii_lowercase().contains(&filter_needle))
-            })
-            .collect();
-        let views_list: Vec<&TableInfo> = self
-            .tables
-            .iter()
-            .filter(|t| {
-                t.table_type.to_ascii_uppercase().contains("VIEW")
-                    && (filter_needle.is_empty()
-                        || t.name.to_ascii_lowercase().contains(&filter_needle))
-            })
-            .collect();
-
-        let mut tree_col = v_flex().gap(px(1.0)).px(px(6.0)).pb(px(12.0));
-        let mut grouped_conn_ids: HashSet<String> = HashSet::new();
-
-        // 1. Render V1 Connection Groups (`databases`, etc.) with their assigned connections nested inside!
-        for (g_idx, grp) in self.groups.iter().enumerate() {
-            let is_renaming = self.renaming_group_id.as_deref() == Some(grp.id.as_str());
-            let grp_id_toggle = grp.id.clone();
-            let grp_id_ctx = grp.id.clone();
-
-            tree_col = tree_col.child(
-                h_flex()
-                    .id(("tree-group", g_idx))
-                    .h(px(26.0))
-                    .px(px(4.0))
-                    .gap(px(5.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.hover_tooltip = None;
-                            this.context_menu = Some((
-                                ContextMenuState {
-                                    position: ev.position,
-                                    items: vec![
-                                        ContextMenuItem::action("grp-new-conn", "New Connection")
-                                            .with_icon(DbxIcon::Plus),
-                                        ContextMenuItem::action("grp-rename", "Rename Group")
-                                            .with_icon(DbxIcon::Edit),
-                                        ContextMenuItem::Separator,
-                                        ContextMenuItem::action("grp-del", "Delete Group")
-                                            .with_icon(DbxIcon::Trash)
-                                            .destructive(),
-                                    ],
-                                },
-                                ContextMenuTarget::Group(grp_id_ctx.clone()),
-                            ));
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener({
-                        let grp_id_row = grp_id_toggle.clone();
-                        move |this, ev: &gpui::ClickEvent, _window, cx| {
-                            if this.row_should_activate(ev.click_count()) {
-                                if let Some(g) = this.groups.iter_mut().find(|g| g.id == grp_id_row)
-                                {
-                                    g.expanded = !g.expanded;
-                                    this.persist_groups(cx);
-                                    cx.notify();
-                                }
-                            }
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id(("tree-group-chev", g_idx))
-                            .p(px(2.0))
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                cx.stop_propagation();
-                                if ev.click_count() == 1 {
-                                    if let Some(g) =
-                                        this.groups.iter_mut().find(|g| g.id == grp_id_toggle)
-                                    {
-                                        g.expanded = !g.expanded;
-                                        this.persist_groups(cx);
-                                        cx.notify();
-                                    }
-                                }
-                            }))
-                            .child(icon(
-                                if grp.expanded {
-                                    DbxIcon::ChevronDown
-                                } else {
-                                    DbxIcon::ChevronRight
-                                },
-                                10.0,
-                                theme.text_muted,
-                            )),
-                    )
-                    .child(icon(
-                        if grp.expanded {
-                            DbxIcon::FolderOpen
-                        } else {
-                            DbxIcon::Folder
-                        },
-                        13.0,
-                        rgb(0xe5a00d),
-                    ))
-                    .child(if is_renaming {
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
-                            .child(self.group_rename_input.clone())
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(grp.name.clone())
-                            .into_any_element()
-                    }),
-            );
-
-            for cid in &grp.connection_ids {
-                grouped_conn_ids.insert(cid.clone());
-                if grp.expanded {
-                    if let Some((c_idx, conn)) = self
-                        .connections
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.id == *cid)
-                    {
-                        tree_col = self.append_connection_branch(
-                            tree_col,
-                            conn,
-                            c_idx,
-                            14.0,
-                            &filter_needle,
-                            &regular_tables,
-                            &views_list,
-                            active_is_mongo,
-                            cx,
-                        );
-                    }
-                }
-            }
+        self.sync_tab_context_on_switch();
+        // App shortcuts (Cmd+R, Cmd+T, ...) need a focused element to dispatch from; like the
+        // V1 webview, the window itself takes keys when nothing inside it is focused.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
         }
 
-        // 2. Render any ungrouped connections cleanly at root level
-        for (c_idx, conn) in self.connections.iter().enumerate() {
-            if grouped_conn_ids.contains(&conn.id) {
-                continue;
-            }
-            tree_col = self.append_connection_branch(
-                tree_col,
-                conn,
-                c_idx,
-                4.0,
-                &filter_needle,
-                &regular_tables,
-                &views_list,
-                active_is_mongo,
-                cx,
-            );
-        }
+        // `.dbx-panel { border-radius: var(--dbx-radius-lg) }` (0 with cornerStyle none).
+        let panel_radius = if floating { theme.r_lg() } else { px(0.0) };
 
-        let active_host_footer = self
-            .active_connection()
-            .map(|c| {
-                if c.port > 0 {
-                    format!("{}:{}", c.host, c.port)
-                } else {
-                    c.host.clone()
-                }
-            })
-            .unwrap_or_else(|| "Not connected".to_string());
+        // 1. AppToolbar (workspace/toolbar.rs)
+        let toolbar = self.render_app_toolbar(window, cx);
 
-        let sidebar = v_flex()
+        // 2. AppSidebar (workspace/sidebar.rs)
+        let sidebar_panel = self.render_sidebar_panel(floating, window, cx);
+        let sidebar = div()
             .w(px(self.sidebar_width))
             .h_full()
+            .flex_shrink_0()
             .rounded(panel_radius)
-            .bg(theme.bg_sidebar)
-            .when(floating, |el| el.border_1().border_color(theme.border))
-            .when(!floating, |el| el.border_r_1().border_color(theme.border))
+            .bg(theme.v1.sidebar)
+            .when(floating, |el| el.border_1().border_color(theme.v1.border))
+            .when(!floating, |el| el.border_r_1().border_color(theme.v1.border))
             .overflow_hidden()
-            // Sidebar top row (matches Pic 1: Import / Export on left, + / refresh / collapse on right)
-            .child(
-                h_flex()
-                    .h(px(32.0))
-                    .px(px(8.0))
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .id("sidebar-import-export")
-                            .px(px(4.0))
-                            .py(px(2.0))
-                            .gap(px(4.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.bg_hover))
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.open_transfer_tab(TransferSubTab::Export, cx);
-                            }))
-                            .child(icon(DbxIcon::ArrowLeftRight, 11.0, theme.text_muted))
-                            .child("Import / Export"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("sidebar-new-group")
-                                    .p(px(4.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.create_new_group(window, cx);
-                                    }))
-                                    .child(icon(DbxIcon::FolderPlus, 13.0, theme.text_secondary)),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-add-conn")
-                                    .p(px(4.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.open_connection_modal(None, cx);
-                                    }))
-                                    .child(icon(DbxIcon::Plus, 12.0, theme.text_secondary)),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-refresh-conns")
-                                    .p(px(4.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.refresh_connections(cx);
-                                    }))
-                                    .child(icon(DbxIcon::Refresh, 12.0, theme.text_secondary)),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-collapse-sidebar")
-                                    .p(px(4.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.sidebar_collapsed = true;
-                                        cx.notify();
-                                    }))
-                                    .child(icon(DbxIcon::PanelLeft, 12.0, theme.text_secondary)),
-                            ),
-                    ),
-            )
-            // Sidebar Search box
-            .child(div().px(px(8.0)).pb(px(6.0)).child(self.sidebar_filter_input.clone()))
-            // Unified Tree Scroll Viewport
-            .child(
-                div()
-                    .id("unified-tree-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(tree_col),
-            )
-            // Sidebar bottom host:port footer (exact Pic 1!)
-            .child(
-                h_flex()
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .gap(px(6.0))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(icon(DbxIcon::Database, 11.0, theme.text_muted))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(theme.text_muted)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(active_host_footer),
-                    ),
-            );
+            .child(sidebar_panel);
 
         // Draggable vertical splitter
         let sidebar_width_now = self.sidebar_width;
+        // `.panel-resize-handle`: in the separated gutter (`gap-1`) it shows the 3-dot grip.
+        let grip_color = theme.v1.muted_foreground;
         let sidebar_splitter = div()
             .id("splitter-sidebar")
-            .w(if floating { px(6.0) } else { px(3.0) })
+            .relative()
+            .flex_shrink_0()
+            .w(if floating { px(4.0) } else { px(3.0) })
             .h_full()
             .cursor_col_resize()
-            .hover(move |s| s.bg(theme.border_focus))
+            .when(!floating, |el| el.hover(move |s| s.bg(theme.v1.ring)))
+            .when(floating, |el| {
+                el.group("sidebar-grip").child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .left(px(0.5))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .opacity(0.75)
+                        .group_hover("sidebar-grip", |s| s.opacity(1.0))
+                        .children((0..3).map(move |_| {
+                            div().size(px(3.0)).rounded_full().bg(grip_color)
+                        })),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
@@ -4215,500 +3930,40 @@ impl Render for DbxWorkspace {
                 .get(self.active_tab_index)
                 .is_some_and(|t| matches!(t.content, TabContent::Sql { .. }));
 
-        let mut tab_bar = h_flex()
-            .h(px(34.0))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(6.0))
-            .gap(px(4.0))
-            .bg(theme.bg_header)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .id("tab-home")
-                    .h(px(26.0))
-                    .w(px(28.0))
-                    .rounded(theme.r_sm())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(self.show_welcome, |el| {
-                        el.bg(theme.bg_surface)
-                            .border_1()
-                            .border_color(theme.border)
-                    })
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.show_welcome = true;
-                        this.sync_welcome(cx);
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        DbxIcon::Home,
-                        13.0,
-                        if self.show_welcome {
-                            theme.text_primary
-                        } else {
-                            theme.text_muted
-                        },
-                    )),
-            );
+        let tab_bar = self.render_tab_bar(window, cx);
 
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            let is_active = !self.show_welcome && idx == self.active_tab_index;
-            let (ic, is_table_green) = tab.tab_icon();
-            let is_pinned = tab.pinned;
-            let title_label = if tab.dirty {
-                SharedString::from(format!("{} *", tab.title))
-            } else {
-                tab.title.clone()
-            };
-            tab_bar = tab_bar.child(
-                h_flex()
-                    .id(("workspace-tab", tab.id))
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .gap(px(6.0))
-                    .rounded(theme.r_sm())
-                    .cursor_pointer()
-                    .bg(if is_active {
-                        theme.bg_surface
-                    } else {
-                        theme.bg_header
-                    })
-                    .when(is_active, |el| el.border_1().border_color(theme.border))
-                    .hover(move |s| {
-                        s.bg(if is_active {
-                            theme.bg_surface
-                        } else {
-                            theme.bg_hover
-                        })
-                    })
-                    .text_xs()
-                    .font_weight(if is_active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(if is_active {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    })
-                    .whitespace_nowrap()
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(idx, cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.context_menu = Some((
-                                ContextMenuState {
-                                    position: ev.position,
-                                    items: vec![
-                                        ContextMenuItem::action(
-                                            "tab-pin",
-                                            if is_pinned { "Unpin Tab" } else { "Pin Tab" },
-                                        ),
-                                        ContextMenuItem::action("tab-dup", "Duplicate SQL Tab"),
-                                        ContextMenuItem::Separator,
-                                        ContextMenuItem::action(
-                                            "tab-close-others",
-                                            "Close Other Tabs",
-                                        ),
-                                        ContextMenuItem::action("tab-close-all", "Close All Tabs"),
-                                        ContextMenuItem::action(
-                                            "tab-reopen",
-                                            "Reopen Closed Tab",
-                                        )
-                                        .with_shortcut("⇧⌘T"),
-                                    ],
-                                },
-                                ContextMenuTarget::Tab(idx),
-                            ));
-                            cx.notify();
-                        }),
-                    )
-                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                        if *hovered {
-                            this.hover_tooltip = Some(HoverTooltipKind::Tab(idx));
-                        } else if this.hover_tooltip == Some(HoverTooltipKind::Tab(idx)) {
-                            this.hover_tooltip = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.active_tab_index = idx;
-                        this.show_welcome = false;
-                        cx.notify();
-                    }))
-                    .when(is_pinned, |el| {
-                        el.child(div().text_xs().text_color(theme.accent).child("📌"))
-                    })
-                    .child(icon(
-                        ic,
-                        12.0,
-                        if is_table_green {
-                            theme.success
-                        } else {
-                            theme.text_secondary
-                        },
-                    ))
-                    .child(title_label)
-                    .when(!is_pinned, |el| {
-                        el.child(
-                            div()
-                                .id(("tab-close", tab.id))
-                                .px(px(2.0))
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .hover(move |s| s.text_color(theme.danger))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(idx, cx);
-                                }))
-                                .child("×"),
-                        )
-                    }),
-            );
+        // V1 `EditorToolbar.vue` (workspace/editor_toolbar.rs).
+        let editor_toolbar = if active_is_sql {
+            Some(self.render_editor_toolbar(window, cx))
+        } else {
+            None
+        };
+
+        // Editor height from V1's percentage split of the measured query surface.
+        let body_h = self.sql_body_h.get();
+        if body_h > 0.0 {
+            self.editor_height =
+                ((1.0 - self.results_pane_pct / 100.0) * body_h - SQL_SPLIT_CHROME).max(60.0);
         }
-
-        tab_bar = tab_bar
-            .child(
-                div()
-                    .id("tab-add")
-                    .p(px(4.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.open_new_query_for_active_context(cx);
-                    }))
-                    .child(icon(DbxIcon::Plus, 12.0, theme.text_muted)),
-            )
-            .child(div().flex_1())
-            .when(active_is_sql, |el| {
-                el.child(
-                    h_flex()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .id("mode-grid")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(if self.bottom_mode == BottomPaneMode::DataGrid {
-                                    theme.bg_selected
-                                } else {
-                                    theme.bg_header
-                                })
-                                .text_xs()
-                                .text_color(theme.text_primary)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.bottom_mode = BottomPaneMode::DataGrid;
-                                    cx.notify();
-                                }))
-                                .child("Data Grid"),
-                        )
-                        .child(
-                            div()
-                                .id("mode-chart")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(if self.bottom_mode == BottomPaneMode::Chart {
-                                    theme.bg_selected
-                                } else {
-                                    theme.bg_header
-                                })
-                                .text_xs()
-                                .text_color(theme.text_primary)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    if let Some(tab) = this.tabs.get(this.active_tab_index) {
-                                        if let TabContent::Sql { grid, .. } = &tab.content {
-                                            let res = grid.read(cx).result();
-                                            this.chart_view
-                                                .update(cx, |c, cx| c.set_result(res, cx));
-                                        }
-                                    }
-                                    this.bottom_mode = BottomPaneMode::Chart;
-                                    cx.notify();
-                                }))
-                                .child("Charts"),
-                        )
-                        .child(
-                            div()
-                                .id("mode-ddl")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(if self.bottom_mode == BottomPaneMode::StructureDdl {
-                                    theme.bg_selected
-                                } else {
-                                    theme.bg_header
-                                })
-                                .text_xs()
-                                .text_color(theme.text_primary)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.bottom_mode = BottomPaneMode::StructureDdl;
-                                    cx.notify();
-                                }))
-                                .child("Structure"),
-                        )
-                        .child(
-                            div()
-                                .id("mode-explain")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(if self.bottom_mode == BottomPaneMode::ExplainPlan {
-                                    theme.bg_selected
-                                } else {
-                                    theme.bg_header
-                                })
-                                .text_xs()
-                                .text_color(theme.text_primary)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.bottom_mode = BottomPaneMode::ExplainPlan;
-                                    cx.notify();
-                                }))
-                                .child("Explain"),
-                        ),
-                )
-            });
-
-        // Real-time SQL Risk Analyzer via `dbx_sql::sql_risk`
-        let active_sql_is_risky = !self.show_welcome
-            && self
-                .tabs
-                .get(self.active_tab_index)
-                .is_some_and(|tab| match &tab.content {
-                    TabContent::Sql { editor, .. } => {
-                        let sql = editor.read(cx).text();
-                        let dt = self
-                            .active_connection()
-                            .map(|c| c.db_type)
-                            .unwrap_or(DatabaseType::Postgres);
-                        dbx_sql::sql_risk::is_dangerous_sql_for_database(sql, dt)
-                    }
-                    _ => false,
-                });
-
-        let active_is_prod = self.active_connection().is_some_and(|c| c.is_production);
-        let active_is_ro = self.active_connection().is_some_and(|c| c.read_only);
-        let active_unlock_rem = self
-            .active_connection_id
-            .as_deref()
-            .and_then(|id| self.is_connection_unlocked(id));
-        let has_open_tx = self.manual_tx_session_id.is_some();
-
-        let active_ctx_chip = self.active_connection().map(|conn| {
-            let db_part = self.active_database.as_deref().unwrap_or("");
-            let sc_part = self.active_schema.as_deref().unwrap_or("");
-            let label = match (db_part.is_empty(), sc_part.is_empty()) {
-                (false, false) => format!("{} / {} / {}", conn.name, db_part, sc_part),
-                (false, true) => format!("{} / {}", conn.name, db_part),
-                _ => conn.name.clone(),
-            };
-            (db_logo_key_for_config(conn), label)
-        });
-
-        let editor_toolbar = h_flex()
-            .h(px(34.0))
-            .w_full()
-            .px(px(8.0))
-            .gap(px(4.0))
-            .bg(theme.bg_surface)
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .when_some(active_ctx_chip, |el, (logo_key, label)| {
-                el.child(
-                    h_flex()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .gap(px(5.0))
-                        .rounded(theme.r_sm())
-                        .bg(theme.bg_header)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .child(db_logo(logo_key, 12.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .whitespace_nowrap()
-                                .child(label),
-                        ),
-                )
-                .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
-            })
-            .child(
-                h_flex()
-                    .id("btn-run-cursor")
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .gap(px(5.0))
-                    .rounded(theme.r_sm())
-                    .bg(if active_is_prod {
-                        theme.danger
-                    } else {
-                        theme.accent
-                    })
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xffffff))
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(if active_is_prod {
-                            theme.danger
-                        } else {
-                            theme.accent_hover
-                        })
-                    })
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.run_active_query(true, false, cx);
-                    }))
-                    .child(icon(DbxIcon::Play, 10.0, rgb(0xffffff)))
-                    .child(if active_is_prod {
-                        "Run PROD (⌘↵)"
-                    } else {
-                        "Run (⌘↵)"
-                    }),
-            )
-            .child(
-                toolbar_button("btn-run-all", "Run All (⌥X)", &theme).on_click(cx.listener(
-                    |this, _ev, _window, cx| {
-                        this.run_active_query(false, false, cx);
-                    },
-                )),
-            )
-            .child(
-                h_flex()
-                    .id("btn-explain")
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .gap(px(4.0))
-                    .rounded(theme.r_sm())
-                    .text_xs()
-                    .text_color(theme.text_primary)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.run_active_explain(cx);
-                    }))
-                    .child(icon(DbxIcon::Activity, 11.0, theme.warning))
-                    .child("Explain"),
-            )
-            .when(is_running, |el| {
-                el.child(
-                    danger_button("btn-cancel", "Stop", &theme).on_click(cx.listener(
-                        |this, _ev, _window, cx| {
-                            this.cancel_active_query(cx);
-                        },
-                    )),
-                )
-            })
-            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
-            .child(
-                toolbar_button(
-                    "btn-tx-mode",
-                    if self.manual_tx_mode { "Tx:M" } else { "Tx:A" },
-                    &theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_manual_tx(cx))),
-            )
-            .when(self.manual_tx_mode, |el| {
-                el.child(
-                    toolbar_button("btn-tx-commit", "Commit", &theme).on_click(cx.listener(
-                        |this, _, _, cx| this.commit_manual_tx(cx),
-                    )),
-                )
-                .child(
-                    danger_button("btn-tx-rollback", "Rollback", &theme).on_click(cx.listener(
-                        |this, _, _, cx| this.rollback_manual_tx(cx),
-                    )),
-                )
-                .when(has_open_tx, |d| d.child(badge("TX OPEN", &theme)))
-            })
-            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
-            .child(
-                toolbar_button("btn-format-sql", "Format", &theme).on_click(cx.listener(
-                    |this, _ev, _window, cx| {
-                        if let Some(tab) = this.tabs.get(this.active_tab_index) {
-                            if let TabContent::Sql { editor, .. } = &tab.content {
-                                editor.update(cx, |ed, cx| ed.format_current_sql(cx));
-                            }
-                        }
-                    },
-                )),
-            )
-            .child(
-                toolbar_button("btn-compress-sql", "Compress", &theme).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if let Some(tab) = this.tabs.get(this.active_tab_index) {
-                            if let TabContent::Sql { editor, .. } = &tab.content {
-                                editor.update(cx, |ed, cx| ed.compress_current_sql(cx));
-                            }
-                        }
-                    },
-                )),
-            )
-            .child(
-                toolbar_button("btn-find-sql", "Find", &theme).on_click(cx.listener(
-                    |this, _ev, window, cx| {
-                        if let Some(tab) = this.tabs.get(this.active_tab_index) {
-                            if let TabContent::Sql { editor, .. } = &tab.content {
-                                editor.update(cx, |ed, cx| ed.open_find(window, cx));
-                            }
-                        }
-                    },
-                )),
-            )
-            .child(
-                toolbar_button("btn-save-sql", "Save", &theme).on_click(cx.listener(
-                    |this, _ev, _window, cx| {
-                        this.save_active_tab_sql(cx);
-                    },
-                )),
-            )
-            .child(div().flex_1())
-            .when(active_is_prod, |el| el.child(prod_badge(&theme)))
-            .when(active_is_ro, |el| {
-                el.child(readonly_badge(active_unlock_rem, &theme))
-            })
-            .when(active_sql_is_risky, |el| {
-                el.child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme.danger_bg)
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.danger)
-                        .child("⚠ Risky SQL"),
-                )
-            });
-
         let editor_height_now = self.editor_height;
+        // Splitpanes divider: a 1px `border` line with a wider invisible drag target.
         let editor_splitter = div()
             .id("splitter-editor")
-            .h(px(5.0))
+            .relative()
+            .h(px(1.0))
             .w_full()
-            .bg(theme.border_subtle)
-            .cursor_row_resize()
-            .hover(move |s| s.bg(theme.border_focus))
+            .flex_shrink_0()
+            .bg(theme.v1.border)
+            .child(
+                div()
+                    .id("splitter-editor-hit")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-3.0))
+                    .h(px(7.0))
+                    .cursor_row_resize(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
@@ -4727,12 +3982,11 @@ impl Render for DbxWorkspace {
             match &active.content {
                 TabContent::TableData {
                     connection_name,
-                    db_logo_key,
                     database,
                     schema,
                     table_name,
-                    query_sql,
                     mode,
+                    column_hint,
                     grid,
                     ..
                 } => {
@@ -4740,233 +3994,21 @@ impl Render for DbxWorkspace {
                         .read(cx)
                         .result()
                         .map(|r| r.columns.len())
-                        .unwrap_or(0);
-                    let db_label = match schema.as_deref() {
-                        Some(sc) if !sc.is_empty() && sc != "main" => format!("{sc}@{database}"),
-                        _ => database.clone(),
-                    };
-                    let tbl_for_struct = table_name.clone();
-                    let sql_for_open = query_sql.clone();
-                    let tbl_for_open = table_name.clone();
+                        .filter(|n| *n > 0)
+                        .or(*column_hint);
                     let cur_mode = *mode;
-
-                    let col_layout_open = grid.read(cx).is_column_layout_open();
-                    let goto_col_open = grid.read(cx).is_goto_column_open();
-                    let detail_open = grid.read(cx).is_detail_drawer_open();
-                    let grid_for_cols = grid.clone();
-                    let grid_for_goto = grid.clone();
-                    let grid_for_info = grid.clone();
-
-                    let breadcrumb_bar = h_flex()
-                        .h(px(34.0))
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .gap(px(5.0))
-                        .bg(theme.bg_surface)
-                        .border_b_1()
-                        .border_color(theme.border_subtle)
-                        .child(db_logo(db_logo_key, 14.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child(connection_name.clone()),
-                        )
-                        .child(div().text_xs().text_color(theme.text_muted).child("/"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child(db_label),
-                        )
-                        .child(div().text_xs().text_color(theme.text_muted).child("/"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(table_name.clone()),
-                        )
-                        .when(col_count > 0, |el| {
-                            el.child(
-                                div()
-                                    .pl(px(6.0))
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child(format!("{col_count} Columns")),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-structure")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .when(cur_mode == TableTabMode::Structure, |el| {
-                                    el.bg(theme.bg_selected)
-                                })
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    if cur_mode == TableTabMode::Structure {
-                                        if let Some(tab) = this.tabs.get_mut(this.active_tab_index)
-                                        {
-                                            if let TabContent::TableData { mode, .. } =
-                                                &mut tab.content
-                                            {
-                                                *mode = TableTabMode::Data;
-                                            }
-                                        }
-                                        cx.notify();
-                                    } else {
-                                        this.open_table_structure(tbl_for_struct.clone(), cx);
-                                    }
-                                }))
-                                .child(icon(DbxIcon::Edit, 11.0, theme.text_secondary))
-                                .child(if cur_mode == TableTabMode::Structure {
-                                    "Table Data"
-                                } else {
-                                    "Edit Structure"
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-columns")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .when(col_layout_open, |el| el.bg(theme.bg_selected))
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                    grid_for_cols.update(cx, |g, cx| g.toggle_column_layout(cx));
-                                }))
-                                .child(icon(DbxIcon::Columns, 11.0, theme.text_secondary))
-                                .child("Columns"),
-                        )
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-goto-col")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .when(goto_col_open, |el| el.bg(theme.bg_selected))
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                    grid_for_goto.update(cx, |g, cx| g.toggle_goto_column(cx));
-                                }))
-                                .child(icon(DbxIcon::Search, 11.0, theme.text_secondary))
-                                .child("Go to Column"),
-                        )
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-table-info")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .when(detail_open, |el| el.bg(theme.bg_selected))
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                    grid_for_info.update(cx, |g, cx| g.toggle_detail_drawer(cx));
-                                }))
-                                .child(icon(DbxIcon::Layers, 11.0, theme.text_secondary))
-                                .child("Table Info"),
-                        )
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-charts")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .when(cur_mode == TableTabMode::Chart, |el| {
-                                    el.bg(theme.bg_selected)
-                                })
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    let res_opt = this.tabs.get(this.active_tab_index).and_then(
-                                        |t| match &t.content {
-                                            TabContent::TableData { grid, .. } => {
-                                                grid.read(cx).result()
-                                            }
-                                            _ => None,
-                                        },
-                                    );
-                                    if let Some(tab) = this.tabs.get_mut(this.active_tab_index) {
-                                        if let TabContent::TableData { mode, .. } = &mut tab.content
-                                        {
-                                            *mode = if *mode == TableTabMode::Chart {
-                                                TableTabMode::Data
-                                            } else {
-                                                TableTabMode::Chart
-                                            };
-                                        }
-                                    }
-                                    this.chart_view
-                                        .update(cx, |c, cx| c.set_result(res_opt, cx));
-                                    cx.notify();
-                                }))
-                                .child(icon(DbxIcon::BarChart, 11.0, theme.text_secondary))
-                                .child("Charts"),
-                        )
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-open-sql")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.add_sql_tab(
-                                        format!("SQL: {tbl_for_open}"),
-                                        Some(tbl_for_open.clone()),
-                                        &sql_for_open,
-                                        cx,
-                                    );
-                                }))
-                                .child(icon(DbxIcon::Code, 11.0, theme.text_secondary))
-                                .child("SQL"),
-                        )
-                        .child(
-                            h_flex()
-                                .id("tbl-btn-tools")
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .gap(px(4.0))
-                                .rounded(theme.r_sm())
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.open_transfer_tab(TransferSubTab::Export, cx);
-                                }))
-                                .child(icon(DbxIcon::ArrowLeftRight, 11.0, theme.text_secondary))
-                                .child("Data Tools"),
-                        );
+                    let breadcrumb_bar = self.render_table_data_header(
+                        table_header::TableHeaderInfo {
+                            connection_name: connection_name.clone(),
+                            database: database.clone(),
+                            schema: schema.clone(),
+                            table_name: table_name.clone(),
+                            column_count: col_count,
+                            mode: cur_mode,
+                            grid: grid.clone(),
+                        },
+                        cx,
+                    );
 
                     let main_surface = match cur_mode {
                         TableTabMode::Data => grid.clone().into_any_element(),
@@ -4991,31 +4033,93 @@ impl Render for DbxWorkspace {
                 TabContent::Sql { editor, grid, .. } => {
                     let bottom_content = match self.bottom_mode {
                         BottomPaneMode::DataGrid => grid.clone().into_any_element(),
+                        BottomPaneMode::Summary => self.render_execution_summary(grid, cx),
+                        BottomPaneMode::Messages => self.render_query_messages(grid, cx),
                         BottomPaneMode::Chart => self.chart_view.clone().into_any_element(),
                         BottomPaneMode::StructureDdl => {
                             self.structure_view.clone().into_any_element()
                         }
                         BottomPaneMode::ExplainPlan => self.explain_view.clone().into_any_element(),
                     };
+                    // V1 mounts the results pane only once the tab has query output.
+                    let has_output = grid.read(cx).has_output()
+                        || self.bottom_mode != BottomPaneMode::DataGrid;
+                    let show_results = has_output && self.results_pane_open;
+                    let result_only = show_results && self.result_fullscreen;
+                    let theme_v1 = theme.v1;
+                    let body_cell = self.sql_body_h.clone();
                     v_flex()
+                        .relative()
                         .flex_1()
                         .min_h(px(0.0))
                         .w_full()
-                        .child(editor_toolbar)
                         .child(
-                            v_flex()
-                                .h(px(self.editor_height))
-                                .w_full()
-                                .child(editor.clone()),
+                            gpui::canvas(
+                                move |bounds, window, _| {
+                                    let h = f32::from(bounds.size.height);
+                                    if (body_cell.get() - h).abs() > 0.5 {
+                                        body_cell.set(h);
+                                        window.refresh();
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
                         )
-                        .child(editor_splitter)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .child(bottom_content),
-                        )
+                        .when(!result_only, |el| {
+                            el.children(editor_toolbar).child(
+                                v_flex()
+                                    .relative()
+                                    .when(show_results, |el| el.h(px(self.editor_height)))
+                                    .when(!show_results, |el| el.flex_1().min_h(px(0.0)))
+                                    .w_full()
+                                    .child(editor.clone())
+                                    // `editor.showResultsPane` floating pill.
+                                    .when(has_output && !self.results_pane_open, |el| {
+                                        el.child(
+                                            div()
+                                                .id("show-results-pane")
+                                                .absolute()
+                                                .bottom(px(12.0))
+                                                .right(px(12.0))
+                                                .h(px(28.0))
+                                                .px(px(12.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(theme_v1.border)
+                                                .bg(dbx_gpui_ui::with_alpha(theme_v1.background, 0.95))
+                                                .shadow_lg()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme_v1.secondary_foreground)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(theme_v1.accent))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.results_pane_open = true;
+                                                    cx.notify();
+                                                }))
+                                                .child(dbx_gpui_ui::lucide("chevron-up", 16.0, theme_v1.secondary_foreground))
+                                                .child("Show results"),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(show_results && !result_only, |el| el.child(editor_splitter))
+                        .when(show_results, |el| {
+                            el.child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .w_full()
+                                    .child(self.render_result_toolbar(grid, cx))
+                                    .child(self.render_result_topbar(grid, cx))
+                                    .child(bottom_content),
+                            )
+                        })
                         .into_any_element()
                 }
                 TabContent::Redis { view } => view.clone().into_any_element(),
@@ -5038,8 +4142,8 @@ impl Render for DbxWorkspace {
             .min_w(px(0.0))
             .h_full()
             .rounded(panel_radius)
-            .bg(theme.bg_surface)
-            .when(floating, |el| el.border_1().border_color(theme.border))
+            .bg(theme.v1.background)
+            .when(floating, |el| el.border_1().border_color(theme.v1.border))
             .overflow_hidden()
             .when(!self.tabs.is_empty(), |el| el.child(tab_bar))
             .child(
@@ -5595,11 +4699,16 @@ impl Render for DbxWorkspace {
                         this.more_menu_open = false;
                         cx.notify();
                     }
+                    if this.editor_popover.is_some() {
+                        this.editor_popover = None;
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .size_full()
+            .font_family(dbx_gpui_ui::fonts::UI_FONT_FAMILY)
             .bg(theme.bg_gutter)
             .text_color(theme.text_primary)
             .when(!self.zen_mode, |el| el.child(toolbar))
@@ -5608,20 +4717,19 @@ impl Render for DbxWorkspace {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .when(floating, |el| el.p(px(6.0)))
+                    .when(floating, |el| el.p(px(4.0)))
                     .items_stretch()
                     .when(!self.sidebar_collapsed && !self.zen_mode, |el| {
                         el.child(sidebar).child(sidebar_splitter)
                     })
                     .child(center_pane)
                     .when(self.right_dock_open && !self.zen_mode, |el| {
-                        el.when(floating, |e| e.child(div().w(px(6.0))))
+                        el.when(floating, |e| e.child(div().w(px(4.0))))
                             .child(self.right_dock.clone())
                     }),
             )
             .children(zen_overlay)
             .children(hover_tooltip_overlay)
-            .children(more_popover)
             .children(delete_group_modal)
             .children(safety_overlay)
             .children(param_overlay)
@@ -5631,1368 +4739,6 @@ impl Render for DbxWorkspace {
                 el.child(modal.clone())
             })
             .when_some(self.quick_open.as_ref(), |el, (qo, _)| el.child(qo.clone()))
-    }
-}
-
-impl DbxWorkspace {
-    #[allow(clippy::too_many_arguments)]
-    fn append_connection_branch(
-        &self,
-        mut tree_col: gpui::Div,
-        conn: &ConnectionConfig,
-        c_idx: usize,
-        base_indent: f32,
-        filter_needle: &str,
-        regular_tables: &[&TableInfo],
-        views_list: &[&TableInfo],
-        active_is_mongo: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let theme = self.theme;
-        let is_active = self.active_connection_id.as_deref() == Some(conn.id.as_str());
-        let is_expanded = is_active && self.expanded_connections.contains(&conn.id);
-        if !filter_needle.is_empty()
-            && !is_active
-            && !conn.name.to_ascii_lowercase().contains(filter_needle)
-        {
-            return tree_col;
-        }
-        let conn_select = conn.clone();
-        let conn_ctx_id = conn.id.clone();
-        let conn_hover_id = conn.id.clone();
-        let conn_sel_key = format!("conn:{}", conn.id);
-        let is_row_selected = self.selected_tree_node.as_deref() == Some(conn_sel_key.as_str());
-        let is_connected = self.connected_ids.contains(&conn.id);
-        let is_prod = conn.is_production;
-        let is_ro = conn.read_only;
-        let logo_key = db_logo_key_for_config(conn);
-
-        tree_col = tree_col.child(
-            h_flex()
-                .id(("tree-conn", c_idx))
-                .h(px(27.0))
-                .pl(px(base_indent))
-                .pr(px(6.0))
-                .gap(px(5.0))
-                .rounded(px(5.0))
-                .cursor_pointer()
-                .when(is_row_selected || is_active, |el| el.bg(theme.bg_hover))
-                .hover(move |s| s.bg(theme.bg_hover))
-                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                    let target = HoverTooltipKind::Connection(conn_hover_id.clone());
-                    if *hovered {
-                        this.hover_tooltip = Some(target);
-                    } else if this.hover_tooltip.as_ref() == Some(&target) {
-                        this.hover_tooltip = None;
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        this.hover_tooltip = None;
-                        this.selected_tree_node = Some(format!("conn:{conn_ctx_id}"));
-                        let items = if is_connected {
-                            vec![
-                                ContextMenuItem::action("conn-disconnect", "Close Connection")
-                                    .with_icon(DbxIcon::X),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-query", "New Query")
-                                    .with_icon(DbxIcon::FilePlus)
-                                    .with_shortcut("⌘T"),
-                                ContextMenuItem::action("conn-objects", "Browse Objects")
-                                    .with_icon(DbxIcon::Layers),
-                                ContextMenuItem::action("conn-edit", "Edit Connection")
-                                    .with_icon(DbxIcon::Edit)
-                                    .with_shortcut("⌘E"),
-                                ContextMenuItem::action("conn-refresh", "Refresh")
-                                    .with_icon(DbxIcon::Refresh)
-                                    .with_shortcut("F5"),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-dashboard", "Server Dashboard")
-                                    .with_icon(DbxIcon::Server),
-                                ContextMenuItem::action("conn-processlist", "Process List")
-                                    .with_icon(DbxIcon::Activity),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-copy-name", "Copy Connection Name")
-                                    .with_icon(DbxIcon::Copy),
-                                ContextMenuItem::action("conn-dup", "Duplicate Connection")
-                                    .with_icon(DbxIcon::Copy),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-delete", "Delete Connection")
-                                    .with_icon(DbxIcon::Trash)
-                                    .destructive(),
-                            ]
-                        } else {
-                            vec![
-                                ContextMenuItem::action("conn-connect", "Open Connection")
-                                    .with_icon(DbxIcon::Play),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-query", "New Query")
-                                    .with_icon(DbxIcon::FilePlus)
-                                    .with_shortcut("⌘T"),
-                                ContextMenuItem::action("conn-edit", "Edit Connection")
-                                    .with_icon(DbxIcon::Edit)
-                                    .with_shortcut("⌘E"),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-copy-name", "Copy Connection Name")
-                                    .with_icon(DbxIcon::Copy),
-                                ContextMenuItem::action("conn-dup", "Duplicate Connection")
-                                    .with_icon(DbxIcon::Copy),
-                                ContextMenuItem::Separator,
-                                ContextMenuItem::action("conn-delete", "Delete Connection")
-                                    .with_icon(DbxIcon::Trash)
-                                    .destructive(),
-                            ]
-                        };
-                        this.context_menu = Some((
-                            ContextMenuState {
-                                position: ev.position,
-                                items,
-                            },
-                            ContextMenuTarget::Connection(conn_ctx_id.clone()),
-                        ));
-                        cx.notify();
-                    }),
-                )
-                .on_click(cx.listener({
-                    let conn_row = conn_select.clone();
-                    move |this, ev: &gpui::ClickEvent, _window, cx| {
-                        this.selected_tree_node = Some(format!("conn:{}", conn_row.id));
-                        if this.row_should_activate(ev.click_count()) {
-                            this.select_connection(conn_row.clone(), cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }
-                }))
-                .child(
-                    div()
-                        .id(("tree-conn-chev", c_idx))
-                        .p(px(2.0))
-                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.selected_tree_node = Some(format!("conn:{}", conn_select.id));
-                            if ev.click_count() == 1 {
-                                this.select_connection(conn_select.clone(), cx);
-                            }
-                        }))
-                        .child(icon(
-                            if is_expanded {
-                                DbxIcon::ChevronDown
-                            } else {
-                                DbxIcon::ChevronRight
-                            },
-                            10.0,
-                            theme.text_muted,
-                        )),
-                )
-                .child(db_logo(logo_key, 15.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .font_weight(if is_active {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
-                        .text_color(theme.text_primary)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(conn.name.clone()),
-                )
-                .when(is_prod, |el| el.child(prod_badge(&theme)))
-                .when(is_ro, |el| {
-                    el.child(readonly_badge(self.is_connection_unlocked(&conn.id), &theme))
-                })
-                .when(is_connected, |el| {
-                    el.child(div().size(px(6.0)).rounded(px(3.0)).bg(theme.success))
-                }),
-        );
-
-        // Expanded children of active connection: Databases → Schemas → Tables / Views / Functions / Sequences → Columns
-        if is_expanded {
-            let configured_default_db = conn
-                .database
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            for (db_idx, db) in self.databases.iter().enumerate() {
-                let is_cur_db = self.active_database.as_deref() == Some(db.name.as_str());
-                let is_db_expanded = is_cur_db && self.expanded_databases.contains(&db.name);
-                let is_default_db = configured_default_db == Some(db.name.as_str());
-                let db_name = db.name.clone();
-                let db_name_ctx = db.name.clone();
-                let db_sel_key = format!("db:{}", db.name);
-                let is_db_sel = self.selected_tree_node.as_deref() == Some(db_sel_key.as_str());
-
-                tree_col = tree_col.child(
-                    h_flex()
-                        .id(("tree-db", db_idx))
-                        .h(px(25.0))
-                        .pl(px(base_indent + 14.0))
-                        .pr(px(6.0))
-                        .gap(px(5.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .when(is_db_sel, |el| el.bg(theme.bg_selected))
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.hover_tooltip = None;
-                                this.selected_tree_node = Some(format!("db:{db_name_ctx}"));
-                                this.context_menu = Some((
-                                    ContextMenuState {
-                                        position: ev.position,
-                                        items: vec![
-                                            ContextMenuItem::action("db-query", "New Query")
-                                                .with_icon(DbxIcon::FilePlus),
-                                            ContextMenuItem::action("db-objects", "Browse Objects")
-                                                .with_icon(DbxIcon::Layers),
-                                            ContextMenuItem::action("db-diff", "Schema Diff")
-                                                .with_icon(DbxIcon::GitCompare),
-                                            ContextMenuItem::action("db-diagram", "ER Diagram")
-                                                .with_icon(DbxIcon::Network),
-                                            ContextMenuItem::Separator,
-                                            ContextMenuItem::action("db-refresh", "Refresh")
-                                                .with_icon(DbxIcon::Refresh),
-                                            ContextMenuItem::action("db-copy-name", "Copy Database Name")
-                                                .with_icon(DbxIcon::Copy),
-                                        ],
-                                    },
-                                    ContextMenuTarget::Database(db_name_ctx.clone()),
-                                ));
-                                cx.notify();
-                            }),
-                        )
-                        .on_click(cx.listener({
-                            let db_row = db_name.clone();
-                            move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                this.selected_tree_node = Some(format!("db:{db_row}"));
-                                if this.row_should_activate(ev.click_count()) {
-                                    this.toggle_or_switch_database(db_row.clone(), false, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }
-                        }))
-                        .child(
-                            div()
-                                .id(("tree-db-chev", db_idx))
-                                .p(px(2.0))
-                                .on_click(cx.listener(
-                                    move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.selected_tree_node = Some(format!("db:{db_name}"));
-                                        if ev.click_count() == 1 {
-                                            this.toggle_or_switch_database(
-                                                db_name.clone(),
-                                                false,
-                                                cx,
-                                            );
-                                        }
-                                    },
-                                ))
-                                .child(icon(
-                                    if is_db_expanded {
-                                        DbxIcon::ChevronDown
-                                    } else {
-                                        DbxIcon::ChevronRight
-                                    },
-                                    10.0,
-                                    theme.text_muted,
-                                )),
-                        )
-                        .child(icon(
-                            DbxIcon::Database,
-                            12.0,
-                            if is_cur_db {
-                                theme.info
-                            } else {
-                                theme.text_muted
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if is_cur_db {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(theme.text_primary)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .child(db.name.clone()),
-                        )
-                        .when(is_default_db, |el| {
-                            el.child(
-                                div()
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .bg(theme.bg_elevated)
-                                    .text_size(px(9.0))
-                                    .text_color(theme.text_muted)
-                                    .child("Default"),
-                            )
-                        }),
-                );
-
-                if is_db_expanded {
-                    // Schema folders (Postgres / SQL Server) OR direct Tables group (SQLite / MySQL / Mongo)
-                    if !self.schemas.is_empty() {
-                        tree_col = tree_col.child(
-                            h_flex()
-                                .id(("tree-schemas-group", db_idx))
-                                .h(px(24.0))
-                                .pl(px(base_indent + 26.0))
-                                .pr(px(6.0))
-                                .gap(px(5.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.bg_hover))
-                                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _w, cx| {
-                                    if this.row_should_activate(ev.click_count()) {
-                                        this.schemas_folder_expanded = !this.schemas_folder_expanded;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .id(("tree-schemas-chev", db_idx))
-                                        .p(px(2.0))
-                                        .on_click(cx.listener(
-                                            |this, ev: &gpui::ClickEvent, _w, cx| {
-                                                cx.stop_propagation();
-                                                if ev.click_count() == 1 {
-                                                    this.schemas_folder_expanded =
-                                                        !this.schemas_folder_expanded;
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .child(icon(
-                                            if self.schemas_folder_expanded {
-                                                DbxIcon::ChevronDown
-                                            } else {
-                                                DbxIcon::ChevronRight
-                                            },
-                                            10.0,
-                                            theme.text_muted,
-                                        )),
-                                )
-                                .child(icon(DbxIcon::Layers, 11.0, theme.text_muted))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.text_secondary)
-                                        .child("Schemas"),
-                                ),
-                        );
-                        if self.schemas_folder_expanded {
-                            for (sc_idx, sc) in self.schemas.iter().enumerate() {
-                                let is_cur_sc =
-                                    self.active_schema.as_deref() == Some(sc.as_str());
-                                let is_sc_expanded =
-                                    is_cur_sc && self.expanded_schemas.contains(sc);
-                                let sc_name = sc.clone();
-                                let sc_ctx = sc.clone();
-                                let sc_hover = sc.clone();
-                                let sc_comment = self.schema_comments.get(sc).cloned();
-                                let sc_sel_key = format!("schema:{sc}");
-                                let is_sc_sel =
-                                    self.selected_tree_node.as_deref() == Some(sc_sel_key.as_str());
-
-                                tree_col = tree_col.child(
-                                    h_flex()
-                                        .id(("tree-schema", sc_idx))
-                                        .h(px(25.0))
-                                        .pl(px(base_indent + 38.0))
-                                        .pr(px(6.0))
-                                        .gap(px(5.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .when(is_sc_sel, |el| el.bg(theme.bg_selected))
-                                        .hover(move |s| s.bg(theme.bg_hover))
-                                        .on_hover(cx.listener(
-                                            move |this, hovered: &bool, _window, cx| {
-                                                let target =
-                                                    HoverTooltipKind::Schema(sc_hover.clone());
-                                                if *hovered {
-                                                    this.hover_tooltip = Some(target);
-                                                } else if this.hover_tooltip.as_ref() == Some(&target)
-                                                {
-                                                    this.hover_tooltip = None;
-                                                }
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, ev: &MouseDownEvent, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.hover_tooltip = None;
-                                                    this.selected_tree_node =
-                                                        Some(format!("schema:{sc_ctx}"));
-                                                    this.context_menu = Some((
-                                                        ContextMenuState {
-                                                            position: ev.position,
-                                                            items: vec![
-                                                                ContextMenuItem::action(
-                                                                    "sc-query",
-                                                                    "New Query",
-                                                                )
-                                                                .with_icon(DbxIcon::FilePlus),
-                                                                ContextMenuItem::action(
-                                                                    "sc-objects",
-                                                                    "Browse Objects",
-                                                                )
-                                                                .with_icon(DbxIcon::Layers),
-                                                                ContextMenuItem::action(
-                                                                    "sc-create-table",
-                                                                    "Create Table",
-                                                                )
-                                                                .with_icon(DbxIcon::Plus),
-                                                                ContextMenuItem::Separator,
-                                                                ContextMenuItem::action(
-                                                                    "sc-refresh",
-                                                                    "Refresh",
-                                                                )
-                                                                .with_icon(DbxIcon::Refresh),
-                                                                ContextMenuItem::action(
-                                                                    "sc-copy-name",
-                                                                    "Copy Schema Name",
-                                                                )
-                                                                .with_icon(DbxIcon::Copy),
-                                                            ],
-                                                        },
-                                                        ContextMenuTarget::Schema(sc_ctx.clone()),
-                                                    ));
-                                                    cx.notify();
-                                                },
-                                            ),
-                                        )
-                                        .on_click(cx.listener({
-                                            let sc_row = sc_name.clone();
-                                            move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                                this.selected_tree_node =
-                                                    Some(format!("schema:{sc_row}"));
-                                                if this.row_should_activate(ev.click_count()) {
-                                                    this.toggle_or_switch_schema(
-                                                        sc_row.clone(),
-                                                        false,
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }))
-                                        .child(
-                                            div()
-                                                .id(("tree-schema-chev", sc_idx))
-                                                .p(px(2.0))
-                                                .on_click(cx.listener(
-                                                    move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                                        cx.stop_propagation();
-                                                        this.selected_tree_node =
-                                                            Some(format!("schema:{sc_name}"));
-                                                        if ev.click_count() == 1 {
-                                                            this.toggle_or_switch_schema(
-                                                                sc_name.clone(),
-                                                                false,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                ))
-                                                .child(icon(
-                                                    if is_sc_expanded {
-                                                        DbxIcon::ChevronDown
-                                                    } else {
-                                                        DbxIcon::ChevronRight
-                                                    },
-                                                    10.0,
-                                                    theme.text_muted,
-                                                )),
-                                        )
-                                        .child(icon(DbxIcon::Layers, 12.0, rgb(0xe5a00d)))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(if is_cur_sc {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::NORMAL
-                                                })
-                                                .text_color(theme.text_primary)
-                                                .whitespace_nowrap()
-                                                .child(sc.clone()),
-                                        )
-                                        .when_some(sc_comment, |el, comment| {
-                                            el.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .pl(px(4.0))
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme.text_muted)
-                                                    .truncate()
-                                                    .child(comment),
-                                            )
-                                        }),
-                                );
-
-                                if is_sc_expanded {
-                                    tree_col = self.append_tables_and_views_tree(
-                                        tree_col,
-                                        base_indent + 50.0,
-                                        regular_tables,
-                                        views_list,
-                                        active_is_mongo,
-                                        cx,
-                                    );
-                                }
-                            }
-                        }
-
-                        // Extensions folder under Postgres database (matches V1 `00:00`)
-                        if !self.schema_objects.extensions.is_empty() {
-                            tree_col = tree_col.child(
-                                h_flex()
-                                    .id(("tree-extensions-group", db_idx))
-                                    .h(px(24.0))
-                                    .pl(px(base_indent + 26.0))
-                                    .pr(px(6.0))
-                                    .gap(px(5.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _w, cx| {
-                                        if this.row_should_activate(ev.click_count()) {
-                                            this.extensions_group_expanded =
-                                                !this.extensions_group_expanded;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .id(("tree-ext-chev", db_idx))
-                                            .p(px(2.0))
-                                            .on_click(cx.listener(
-                                                |this, ev: &gpui::ClickEvent, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    if ev.click_count() == 1 {
-                                                        this.extensions_group_expanded =
-                                                            !this.extensions_group_expanded;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                            .child(icon(
-                                                if self.extensions_group_expanded {
-                                                    DbxIcon::ChevronDown
-                                                } else {
-                                                    DbxIcon::ChevronRight
-                                                },
-                                                10.0,
-                                                theme.text_muted,
-                                            )),
-                                    )
-                                    .child(icon(DbxIcon::Sliders, 11.0, theme.text_muted))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .child(format!(
-                                                "Extensions  {}",
-                                                self.schema_objects.extensions.len()
-                                            )),
-                                    ),
-                            );
-                            if self.extensions_group_expanded {
-                                for ext in &self.schema_objects.extensions {
-                                    tree_col = tree_col.child(
-                                        h_flex()
-                                            .h(px(22.0))
-                                            .pl(px(base_indent + 44.0))
-                                            .pr(px(8.0))
-                                            .gap(px(5.0))
-                                            .child(icon(DbxIcon::Sliders, 10.0, theme.text_muted))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_xs()
-                                                    .text_color(theme.text_secondary)
-                                                    .truncate()
-                                                    .child(ext.name.clone()),
-                                            ),
-                                    );
-                                }
-                            }
-                        }
-                    } else if conn.db_type != DatabaseType::Redis {
-                        tree_col = self.append_tables_and_views_tree(
-                            tree_col,
-                            base_indent + 28.0,
-                            regular_tables,
-                            views_list,
-                            active_is_mongo,
-                            cx,
-                        );
-                    }
-                }
-            }
-
-            // Users & Privileges (matches V1 sidebar under connection alongside databases)
-            if conn.db_type != DatabaseType::Redis && conn.db_type != DatabaseType::Sqlite {
-                tree_col = tree_col.child(
-                    h_flex()
-                        .id(("tree-users-privs", c_idx))
-                        .h(px(25.0))
-                        .pl(px(base_indent + 14.0))
-                        .pr(px(6.0))
-                        .gap(px(6.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.open_admin_tab(AdminSubTab::UsersRoles, cx);
-                        }))
-                        .child(div().w(px(10.0)))
-                        .child(icon(DbxIcon::Shield, 12.0, theme.text_muted))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child("Users & Privileges"),
-                        ),
-                );
-            }
-        }
-
-        tree_col
-    }
-
-    fn append_tables_and_views_tree(
-        &self,
-        mut tree_col: gpui::Div,
-        indent: f32,
-        regular_tables: &[&TableInfo],
-        views_list: &[&TableInfo],
-        is_mongo: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let theme = self.theme;
-        let group_label = if is_mongo { "Collections" } else { "Tables" };
-
-        // Group child partitions cleanly underneath their parent table (matches V1 `Tables 1` -> `event_log`)
-        let mut root_tables: Vec<&TableInfo> = Vec::new();
-        let mut partitions_by_parent: HashMap<String, Vec<&TableInfo>> = HashMap::new();
-        for &tbl in regular_tables {
-            if let Some(parent) = tbl.parent_name.as_deref().filter(|p| !p.is_empty()) {
-                partitions_by_parent
-                    .entry(parent.to_string())
-                    .or_default()
-                    .push(tbl);
-            } else {
-                root_tables.push(tbl);
-            }
-        }
-
-        // `Tables <count>` folder header (clickable expand/collapse + full V1 right-click menu)
-        tree_col = tree_col.child(
-            h_flex()
-                .id("tree-tables-group")
-                .h(px(24.0))
-                .pl(px(indent))
-                .pr(px(8.0))
-                .gap(px(5.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.bg_hover))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        this.hover_tooltip = None;
-                        this.context_menu = Some((
-                            ContextMenuState {
-                                position: ev.position,
-                                items: vec![
-                                    ContextMenuItem::action("tg-query", "New Query")
-                                        .with_icon(DbxIcon::FilePlus),
-                                    ContextMenuItem::action("tg-objects", "Browse Objects")
-                                        .with_icon(DbxIcon::Layers),
-                                    ContextMenuItem::action("tg-create-table", "Create Table")
-                                        .with_icon(DbxIcon::Plus),
-                                    ContextMenuItem::Separator,
-                                    ContextMenuItem::action("tg-import", "Import Data")
-                                        .with_icon(DbxIcon::Upload),
-                                    ContextMenuItem::action("tg-export", "Export Data")
-                                        .with_icon(DbxIcon::Download),
-                                    ContextMenuItem::Separator,
-                                    ContextMenuItem::action("tg-refresh", "Refresh")
-                                        .with_icon(DbxIcon::Refresh),
-                                ],
-                            },
-                            ContextMenuTarget::TablesGroup,
-                        ));
-                        cx.notify();
-                    }),
-                )
-                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _window, cx| {
-                    if this.row_should_activate(ev.click_count()) {
-                        this.tables_group_expanded = !this.tables_group_expanded;
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    div()
-                        .id("tree-tables-chev")
-                        .p(px(2.0))
-                        .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _w, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count() == 1 {
-                                this.tables_group_expanded = !this.tables_group_expanded;
-                                cx.notify();
-                            }
-                        }))
-                        .child(icon(
-                            if self.tables_group_expanded {
-                                DbxIcon::ChevronDown
-                            } else {
-                                DbxIcon::ChevronRight
-                            },
-                            10.0,
-                            theme.text_muted,
-                        )),
-                )
-                .child(icon(
-                    if is_mongo {
-                        DbxIcon::Braces
-                    } else {
-                        DbxIcon::Table
-                    },
-                    12.0,
-                    theme.info,
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .child(group_label),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(root_tables.len().to_string()),
-                ),
-        );
-
-        if self.tables_group_expanded {
-            for (idx, table) in root_tables.iter().enumerate() {
-                let expanded = self.expanded_tables.contains(&table.name);
-                let toggle_name = table.name.clone();
-                let open_name = table.name.clone();
-                let ctx_tbl_name = table.name.clone();
-                let child_parts = partitions_by_parent.get(&table.name);
-                let is_open_tab = !self.show_welcome
-                    && self.tabs.get(self.active_tab_index).is_some_and(|t| {
-                        matches!(&t.content, TabContent::TableData { table_name, .. } if table_name == &table.name)
-                    });
-
-                tree_col = tree_col.child(
-                    h_flex()
-                        .id(("tree-table", idx))
-                        .h(px(24.0))
-                        .pl(px(indent + 14.0))
-                        .pr(px(6.0))
-                        .gap(px(5.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .when(is_open_tab, |el| el.bg(theme.bg_selected))
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.hover_tooltip = None;
-                                this.selected_tree_node = Some(format!("table:{ctx_tbl_name}"));
-                                this.context_menu = Some((
-                                    ContextMenuState {
-                                        position: ev.position,
-                                        items: vec![
-                                            ContextMenuItem::action("tbl-data", "View Table")
-                                                .with_icon(DbxIcon::Table),
-                                            ContextMenuItem::action(
-                                                "tbl-struct",
-                                                "Design Table Structure",
-                                            )
-                                            .with_icon(DbxIcon::Edit),
-                                            ContextMenuItem::action("tbl-query", "New Query")
-                                                .with_icon(DbxIcon::FilePlus),
-                                            ContextMenuItem::action("tbl-ddl", "View DDL")
-                                                .with_icon(DbxIcon::Code),
-                                            ContextMenuItem::Separator,
-                                            ContextMenuItem::action("tbl-export", "Export Data")
-                                                .with_icon(DbxIcon::Download),
-                                            ContextMenuItem::action(
-                                                "tbl-copy-name",
-                                                "Copy Table Name",
-                                            )
-                                            .with_icon(DbxIcon::Copy),
-                                            ContextMenuItem::action(
-                                                "tbl-copy-qualified",
-                                                "Copy Qualified Name",
-                                            )
-                                            .with_icon(DbxIcon::Copy),
-                                            ContextMenuItem::Separator,
-                                            ContextMenuItem::action(
-                                                "tbl-truncate",
-                                                "Truncate Table...",
-                                            )
-                                            .with_icon(DbxIcon::Trash)
-                                            .destructive(),
-                                            ContextMenuItem::action("tbl-drop", "Drop Table...")
-                                                .with_icon(DbxIcon::Trash)
-                                                .destructive(),
-                                        ],
-                                    },
-                                    ContextMenuTarget::Table(ctx_tbl_name.clone()),
-                                ));
-                                cx.notify();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
-                            this.selected_tree_node = Some(format!("table:{open_name}"));
-                            if this.row_should_activate(ev.click_count()) {
-                                this.open_table_data_tab(open_name.clone(), cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }))
-                        .when(!is_mongo, |el| {
-                            el.child(
-                                div()
-                                    .id(("tree-table-exp", idx))
-                                    .p(px(2.0))
-                                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        if ev.click_count() == 1 {
-                                            this.toggle_table_expand(toggle_name.clone(), cx);
-                                        }
-                                    }))
-                                    .child(icon(
-                                        if expanded {
-                                            DbxIcon::ChevronDown
-                                        } else {
-                                            DbxIcon::ChevronRight
-                                        },
-                                        10.0,
-                                        theme.text_muted,
-                                    )),
-                            )
-                        })
-                        .child(icon(
-                            if is_mongo {
-                                DbxIcon::Braces
-                            } else {
-                                DbxIcon::Table
-                            },
-                            12.0,
-                            theme.info,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_xs()
-                                .font_weight(if is_open_tab {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(theme.text_primary)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .child(table.name.clone()),
-                        ),
-                );
-
-                if expanded && !is_mongo {
-                    if let Some(cols) = self.table_columns.get(&table.name) {
-                        for (col_idx, col) in cols.iter().enumerate() {
-                            let col_tbl_name = table.name.clone();
-                            let col_jump_name = col.name.clone();
-                            let col_sel_key = format!("col:{}:{}", table.name, col.name);
-                            let is_col_sel = self.selected_tree_node.as_deref()
-                                == Some(col_sel_key.as_str());
-                            tree_col = tree_col.child(
-                                h_flex()
-                                    .id(("tree-col", idx * 1024 + col_idx))
-                                    .h(px(21.0))
-                                    .pl(px(indent + 34.0))
-                                    .pr(px(8.0))
-                                    .gap(px(5.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .when(is_col_sel, |el| el.bg(theme.bg_selected))
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_click(cx.listener(
-                                        move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                            this.selected_tree_node =
-                                                Some(format!("col:{col_tbl_name}:{col_jump_name}"));
-                                            if ev.click_count() >= 2 {
-                                                // V1 parity: double-clicking a column opens Design Table Structure
-                                                this.open_table_structure(
-                                                    col_tbl_name.clone(),
-                                                    cx,
-                                                );
-                                            } else {
-                                                // V1 parity: single-clicking a column locates it in the open DataGrid
-                                                if let Some(tab) =
-                                                    this.tabs.get(this.active_tab_index)
-                                                {
-                                                    if let TabContent::TableData {
-                                                        table_name,
-                                                        grid,
-                                                        ..
-                                                    } = &tab.content
-                                                    {
-                                                        if table_name == &col_tbl_name {
-                                                            grid.update(cx, |g, cx| {
-                                                                g.jump_to_column_by_name(
-                                                                    &col_jump_name,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }
-                                        },
-                                    ))
-                                    .child(if col.is_primary_key {
-                                        icon(DbxIcon::Key, 10.0, theme.warning).into_any_element()
-                                    } else {
-                                        div()
-                                            .w(px(10.0))
-                                            .text_xs()
-                                            .text_color(theme.text_muted)
-                                            .child("•")
-                                            .into_any_element()
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .child(col.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.text_muted)
-                                            .whitespace_nowrap()
-                                            .child(col.data_type.clone()),
-                                    ),
-                            );
-                        }
-                    }
-
-                    // Nested child partitions (e.g., event_log_2025_10..default) cleanly under parent table
-                    if let Some(parts) = child_parts {
-                        tree_col = tree_col.child(
-                            h_flex()
-                                .h(px(21.0))
-                                .pl(px(indent + 34.0))
-                                .pr(px(8.0))
-                                .gap(px(5.0))
-                                .child(icon(DbxIcon::Layers, 10.0, theme.text_muted))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.text_muted)
-                                        .child(format!("Partitions  {}", parts.len())),
-                                ),
-                        );
-                        for (p_idx, part) in parts.iter().enumerate() {
-                            let part_open = part.name.clone();
-                            let part_ctx = part.name.clone();
-                            tree_col = tree_col.child(
-                                h_flex()
-                                    .id(("tree-partition", idx * 1024 + p_idx))
-                                    .h(px(22.0))
-                                    .pl(px(indent + 48.0))
-                                    .pr(px(8.0))
-                                    .gap(px(5.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.bg_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(
-                                            move |this, ev: &MouseDownEvent, _window, cx| {
-                                                cx.stop_propagation();
-                                                this.hover_tooltip = None;
-                                                this.selected_tree_node =
-                                                    Some(format!("table:{part_ctx}"));
-                                                this.context_menu = Some((
-                                                    ContextMenuState {
-                                                        position: ev.position,
-                                                        items: vec![
-                                                            ContextMenuItem::action(
-                                                                "tbl-data",
-                                                                "View Table",
-                                                            )
-                                                            .with_icon(DbxIcon::Table),
-                                                            ContextMenuItem::action(
-                                                                "tbl-query",
-                                                                "New Query",
-                                                            )
-                                                            .with_icon(DbxIcon::FilePlus),
-                                                            ContextMenuItem::action(
-                                                                "tbl-ddl",
-                                                                "View DDL",
-                                                            )
-                                                            .with_icon(DbxIcon::Code),
-                                                            ContextMenuItem::Separator,
-                                                            ContextMenuItem::action(
-                                                                "tbl-copy-name",
-                                                                "Copy Table Name",
-                                                            )
-                                                            .with_icon(DbxIcon::Copy),
-                                                            ContextMenuItem::action(
-                                                                "tbl-copy-qualified",
-                                                                "Copy Qualified Name",
-                                                            )
-                                                            .with_icon(DbxIcon::Copy),
-                                                        ],
-                                                    },
-                                                    ContextMenuTarget::Table(part_ctx.clone()),
-                                                ));
-                                                cx.notify();
-                                            },
-                                        ),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                            this.selected_tree_node =
-                                                Some(format!("table:{part_open}"));
-                                            if this.row_should_activate(ev.click_count()) {
-                                                this.open_table_data_tab(part_open.clone(), cx);
-                                            } else {
-                                                cx.notify();
-                                            }
-                                        },
-                                    ))
-                                    .child(icon(DbxIcon::Table, 10.0, theme.text_muted))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .truncate()
-                                            .child(part.name.clone()),
-                                    ),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Views folder (always clean collapsible folder matching V1)
-        if !is_mongo {
-            tree_col = tree_col.child(
-                h_flex()
-                    .id("tree-views-group")
-                    .h(px(24.0))
-                    .pl(px(indent))
-                    .pr(px(8.0))
-                    .gap(px(5.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _window, cx| {
-                        if this.row_should_activate(ev.click_count()) {
-                            this.views_group_expanded = !this.views_group_expanded;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("tree-views-chev")
-                            .p(px(2.0))
-                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _w, cx| {
-                                cx.stop_propagation();
-                                if ev.click_count() == 1 {
-                                    this.views_group_expanded = !this.views_group_expanded;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(icon(
-                                if self.views_group_expanded {
-                                    DbxIcon::ChevronDown
-                                } else {
-                                    DbxIcon::ChevronRight
-                                },
-                                10.0,
-                                theme.text_muted,
-                            )),
-                    )
-                    .child(icon(DbxIcon::Columns, 11.0, rgb(0x8b5cf6)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(if views_list.is_empty() {
-                                "Views".to_string()
-                            } else {
-                                format!("Views  {}", views_list.len())
-                            }),
-                    ),
-            );
-            if self.views_group_expanded {
-                for (v_idx, v) in views_list.iter().enumerate() {
-                    let v_name = v.name.clone();
-                    let v_ctx = v.name.clone();
-                    tree_col = tree_col.child(
-                        h_flex()
-                            .id(("tree-view", v_idx))
-                            .h(px(23.0))
-                            .pl(px(indent + 16.0))
-                            .gap(px(5.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.bg_hover))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.hover_tooltip = None;
-                                    this.selected_tree_node = Some(format!("view:{v_ctx}"));
-                                    this.context_menu = Some((
-                                        ContextMenuState {
-                                            position: ev.position,
-                                            items: vec![
-                                                ContextMenuItem::action("tbl-data", "View Data")
-                                                    .with_icon(DbxIcon::Table),
-                                                ContextMenuItem::action("tbl-query", "New Query")
-                                                    .with_icon(DbxIcon::FilePlus),
-                                                ContextMenuItem::action("tbl-ddl", "View DDL")
-                                                    .with_icon(DbxIcon::Code),
-                                                ContextMenuItem::Separator,
-                                                ContextMenuItem::action(
-                                                    "tbl-copy-name",
-                                                    "Copy View Name",
-                                                )
-                                                .with_icon(DbxIcon::Copy),
-                                                ContextMenuItem::action(
-                                                    "tbl-copy-qualified",
-                                                    "Copy Qualified Name",
-                                                )
-                                                .with_icon(DbxIcon::Copy),
-                                            ],
-                                        },
-                                        ContextMenuTarget::Table(v_ctx.clone()),
-                                    ));
-                                    cx.notify();
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                this.selected_tree_node = Some(format!("view:{v_name}"));
-                                if this.row_should_activate(ev.click_count()) {
-                                    this.open_table_data_tab(v_name.clone(), cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }))
-                            .child(icon(DbxIcon::Columns, 11.0, rgb(0x8b5cf6)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
-                                    .whitespace_nowrap()
-                                    .child(v.name.clone()),
-                            ),
-                    );
-                }
-            }
-        }
-
-        // Functions folder (collapsible with function leaves)
-        if !is_mongo {
-            tree_col = tree_col.child(
-                h_flex()
-                    .id("tree-functions-group")
-                    .h(px(24.0))
-                    .pl(px(indent))
-                    .pr(px(8.0))
-                    .gap(px(5.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _window, cx| {
-                        if this.row_should_activate(ev.click_count()) {
-                            this.functions_group_expanded = !this.functions_group_expanded;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("tree-funcs-chev")
-                            .p(px(2.0))
-                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _w, cx| {
-                                cx.stop_propagation();
-                                if ev.click_count() == 1 {
-                                    this.functions_group_expanded = !this.functions_group_expanded;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(icon(
-                                if self.functions_group_expanded {
-                                    DbxIcon::ChevronDown
-                                } else {
-                                    DbxIcon::ChevronRight
-                                },
-                                10.0,
-                                theme.text_muted,
-                            )),
-                    )
-                    .child(icon(DbxIcon::Code, 11.0, theme.info))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(if self.schema_objects.functions.is_empty() {
-                                "Functions".to_string()
-                            } else {
-                                format!("Functions  {}", self.schema_objects.functions.len())
-                            }),
-                    ),
-            );
-            if self.functions_group_expanded {
-                for (f_idx, func) in self.schema_objects.functions.iter().enumerate() {
-                    tree_col = tree_col.child(
-                        h_flex()
-                            .id(("tree-func", f_idx))
-                            .h(px(22.0))
-                            .pl(px(indent + 16.0))
-                            .pr(px(8.0))
-                            .gap(px(5.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.bg_hover))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.open_object_browser_tab(cx);
-                            }))
-                            .child(icon(DbxIcon::Code, 10.0, theme.text_muted))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .truncate()
-                                    .child(func.name.clone()),
-                            ),
-                    );
-                }
-            }
-        }
-
-        // Sequences folder (collapsible with sequence leaves)
-        if !is_mongo {
-            tree_col = tree_col.child(
-                h_flex()
-                    .id("tree-sequences-group")
-                    .h(px(24.0))
-                    .pl(px(indent))
-                    .pr(px(8.0))
-                    .gap(px(5.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_hover))
-                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _window, cx| {
-                        if this.row_should_activate(ev.click_count()) {
-                            this.sequences_group_expanded = !this.sequences_group_expanded;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("tree-seqs-chev")
-                            .p(px(2.0))
-                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _w, cx| {
-                                cx.stop_propagation();
-                                if ev.click_count() == 1 {
-                                    this.sequences_group_expanded = !this.sequences_group_expanded;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(icon(
-                                if self.sequences_group_expanded {
-                                    DbxIcon::ChevronDown
-                                } else {
-                                    DbxIcon::ChevronRight
-                                },
-                                10.0,
-                                theme.text_muted,
-                            )),
-                    )
-                    .child(icon(DbxIcon::Layers, 11.0, theme.text_muted))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(if self.schema_objects.sequences.is_empty() {
-                                "Sequences".to_string()
-                            } else {
-                                format!("Sequences  {}", self.schema_objects.sequences.len())
-                            }),
-                    ),
-            );
-            if self.sequences_group_expanded {
-                for (s_idx, seq) in self.schema_objects.sequences.iter().enumerate() {
-                    tree_col = tree_col.child(
-                        h_flex()
-                            .id(("tree-seq", s_idx))
-                            .h(px(22.0))
-                            .pl(px(indent + 16.0))
-                            .pr(px(8.0))
-                            .gap(px(5.0))
-                            .rounded(px(4.0))
-                            .child(icon(DbxIcon::Layers, 10.0, theme.text_muted))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .truncate()
-                                    .child(seq.name.clone()),
-                            ),
-                    );
-                }
-            }
-        }
-
-        tree_col
     }
 }
 

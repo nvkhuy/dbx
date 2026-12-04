@@ -57,6 +57,8 @@ pub struct SqlSnippet {
 pub struct GpuiWorkspacePrefs {
     pub floating_panels: bool,
     pub default_max_rows: usize,
+    /// V1 `editorSettings.pageSize`: rows per result page.
+    pub result_page_size: usize,
     pub show_welcome_on_start: bool,
     pub welcome_page_mode: String, // "workspace" | "intro"
     pub accent_palette: String,
@@ -75,6 +77,9 @@ pub struct GpuiWorkspacePrefs {
     pub execute_at_cursor_default: bool,
     pub auto_commit: bool,
     pub sql_uppercase_keywords: bool,
+    /// V1 `showInsertValueHints` / `sqlSemanticDiagnosticsMode` toolbar toggles.
+    pub v1_insert_value_hints: bool,
+    pub v1_semantic_diagnostics: bool,
     pub sql_indent_spaces: u8,
     pub double_click_opens_table: bool,
     #[serde(default = "default_sidebar_activation")]
@@ -93,6 +98,7 @@ impl Default for GpuiWorkspacePrefs {
         Self {
             floating_panels: false,
             default_max_rows: 1000,
+            result_page_size: 100,
             show_welcome_on_start: true,
             welcome_page_mode: "workspace".to_string(),
             accent_palette: "blue".to_string(),
@@ -111,6 +117,8 @@ impl Default for GpuiWorkspacePrefs {
             execute_at_cursor_default: true,
             auto_commit: true,
             sql_uppercase_keywords: true,
+            v1_insert_value_hints: true,
+            v1_semantic_diagnostics: false,
             sql_indent_spaces: 2,
             double_click_opens_table: false,
             sidebar_activation: "single".to_string(),

@@ -246,6 +246,27 @@ pub fn db_logo_asset_path(key: &str) -> &'static str {
 }
 
 /// Render an authentic full-color database brand logo at the given pixel size.
+/// V1 `DatabaseIcon.vue`: an `object-contain` logo in a `size_px` box, visually scaled
+/// (`transform: scale(1.35)`, impala 1.55, solr 1.02) without changing layout.
+pub fn database_icon(key: &str, size_px: f32) -> gpui::Div {
+    use gpui::{ParentElement as _, Styled as _};
+    let scale = match key.to_ascii_lowercase().as_str() {
+        "impala" => 1.55,
+        "solr" => 1.02,
+        _ => 1.35,
+    };
+    let inner = size_px * scale;
+    let offset = (size_px - inner) / 2.0;
+    gpui::div().relative().flex_shrink_0().size(px(size_px)).child(
+        img(db_logo_asset_path(key))
+            .absolute()
+            .left(px(offset))
+            .top(px(offset))
+            .size(px(inner))
+            .object_fit(ObjectFit::Contain),
+    )
+}
+
 pub fn db_logo(key: &str, size_px: f32) -> Img {
     use gpui::Styled as _;
     img(db_logo_asset_path(key))
@@ -264,12 +285,26 @@ pub fn icon(kind: DbxIcon, size_px: f32, color: Rgba) -> Svg {
         .flex_shrink_0()
 }
 
+/// Render a V1 Lucide icon by its kebab-case name (e.g. `"database-zap"`), exactly as
+/// `@lucide/vue` draws it in V1. Names come from `scripts/gen_lucide.py`.
+pub fn lucide(name: &str, size_px: f32, color: Rgba) -> Svg {
+    use gpui::Styled as _;
+    svg()
+        .path(SharedString::from(format!("lucide/{name}.svg")))
+        .size(px(size_px))
+        .text_color(color)
+        .flex_shrink_0()
+}
+
 /// AssetSource supplying DBX's embedded Lucide UI icons & multi-color Database brand logos to GPUI.
 pub struct DbxAssets;
 
 impl AssetSource for DbxAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(DbxIcon::svg_bytes(path).map(Cow::Borrowed))
+        Ok(DbxIcon::svg_bytes(path)
+            .or_else(|| crate::lucide_assets::lucide_svg_bytes(path))
+            .or_else(|| crate::badge_assets::sidebar_badge_svg_bytes(path))
+            .map(Cow::Borrowed))
     }
 
     fn list(&self, _path: &str) -> Result<Vec<SharedString>> {

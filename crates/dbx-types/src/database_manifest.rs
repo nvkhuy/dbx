@@ -151,6 +151,10 @@ pub struct DatabaseManifestEntry {
     pub support_level: DatabaseSupportLevel,
     #[serde(default)]
     pub capabilities: DatabaseCapabilityFlags,
+    /// Descriptor `traits` (`schemaAware`, `singleDatabase`, ...), as the frontend's
+    /// `databaseTypesWithTrait` reads them.
+    #[serde(default)]
+    pub traits: std::collections::BTreeMap<String, bool>,
 }
 
 impl DatabaseManifestEntry {
@@ -195,6 +199,11 @@ pub fn entries() -> &'static [DatabaseManifestEntry] {
 
 pub fn entry(db_type: &DatabaseType) -> Option<&'static DatabaseManifestEntry> {
     entries().iter().find(|candidate| candidate.db_type == *db_type)
+}
+
+/// `databaseTypesWithTrait(trait).has(dbType)`.
+pub fn has_trait(db_type: &DatabaseType, name: &str) -> bool {
+    entry(db_type).is_some_and(|candidate| candidate.traits.get(name).copied().unwrap_or(false))
 }
 
 pub fn default_port(db_type: &DatabaseType) -> Option<u16> {

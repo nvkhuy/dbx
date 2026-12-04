@@ -61,6 +61,10 @@ impl ExplainPlanView {
         }
     }
 
+    pub fn has_output(&self) -> bool {
+        self.result.is_some() || self.error.is_some()
+    }
+
     pub fn set_theme(&mut self, theme: DbxTheme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
